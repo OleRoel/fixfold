@@ -6,4 +6,8 @@ constraints:
   , clash-lib     == 1.10.2
   , clash-ghc     == 1.10.2
 
+-- The blocks package's clash executable (HDL generation in the Makefile).
+package fixfold-blocks
+  flags: +dev
+
 write-ghc-environment-files: never
