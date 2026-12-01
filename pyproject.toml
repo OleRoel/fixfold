@@ -1,0 +1,30 @@
+# SPDX-FileCopyrightText: 2026 Ole Roel
+# SPDX-License-Identifier: Apache-2.0 WITH AdditionRef-fixfold-output-exception
+#
+# Python environment of the tests (scripts/test_models.py): test models with random weights,
+# operator variants, and the independent numpy integer reference. Not a package:
+#   uv run python scripts/test_models.py ...
+[project]
+name = "fixfold-tests"
+version = "0.1.0"
+description = "Test models and independent references for fixfold"
+requires-python = ">=3.12,<3.15"
+dependencies = [
+    "numpy",
+    "onnx",
+    "onnxruntime",
+    "onnxscript",
+    "torch",
+]
+
+[tool.uv]
+package = false
+
+# CPU-only PyTorch wheels (no CUDA download)
+[tool.uv.sources]
+torch = { index = "pytorch-cpu" }
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true

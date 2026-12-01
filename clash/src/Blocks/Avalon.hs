@@ -1,0 +1,282 @@
+-- SPDX-FileCopyrightText: 2026 Ole Roel
+-- SPDX-License-Identifier: Apache-2.0 WITH AdditionRef-fixfold-output-exception
+{-# LANGUAGE AllowAmbiguousTypes #-}
+{-# LANGUAGE NoImplicitPrelude #-}
+{-# OPTIONS_GHC -fplugin GHC.TypeLits.Normalise #-}
+{-# OPTIONS_GHC -fplugin GHC.TypeLits.KnownNat.Solver #-}
+{-# OPTIONS_GHC -fplugin GHC.TypeLits.Extra.Solver #-}
+
+-- | A network block behind an Avalon-MM register map (docs/formats.md,
+-- section 5), so a host processor can run a generated network: write the
+-- inputs, START, read the outputs and the argmax (docs/design.md, "Avalon-MM
+-- wrapper"). The map is that of SiliconBrain's engine, whose host tools run
+-- generated networks unchanged.
+--
+-- Avalon-MM slave: 32 bit, word addresses (12 bit = 16 KiB), readLatency 1,
+-- no waitrequest. Byte offsets:
+--
+-- >  0x0000 ID         RO  0x4E4E4334 ("NNC4")
+-- >  0x0004 CTRL       WO  bit0 START (ignored while busy)
+-- >  0x0008 STATUS     RO  bit0 BUSY, bit1 DONE, bit2 BUF, bit3 FILL
+-- >  0x000C NET_HASH   RO
+-- >  0x0010 N_INPUTS   RO
+-- >  0x0014 N_OUTPUTS  RO
+-- >  0x0018 FORMAT     RO  [7:0] frac, [15:8] 16, [23:16] layers, [31:24] lanes
+-- >  0x001C CYCLES     RO  busy cycles of the last completed inference
+-- >  0x0020 ARGMAX0    RO  first maximal output of buffer 0
+-- >  0x0024 ARGMAX1    RO  same for buffer 1
+-- >  0x0028 DONE_COUNT RO  completed inferences (wraps)
+-- >  0x1000 + 4*i      RW  INPUT[i] of the FILL buffer (sign-extended; reads only while idle)
+-- >  0x2000 + 4*o      RO  OUTPUT[o] of buffer 0
+-- >  0x2800 + 4*o      RO  OUTPUT[o] of buffer 1
+-- >  0x3000 + 4*k      WO  INPUT[2k] = bits 15..0, INPUT[2k+1] = bits 31..16
+--
+-- Double buffering: input writes go to the FILL buffer at any time. START
+-- (idle only) runs on FILL, makes it BUF and toggles FILL; the results go to
+-- output buffer BUF and stay there until the second START after it.
+--
+-- Inside: the input buffers are 2 * pin banks of block RAM (stream value j in
+-- bank j mod 2pin, row j div 2pin), so one beat of the network (pin values) is
+-- one read of half the banks, and a packed write (2 values) goes to two banks.
+-- INPUT[i] is stream value i, unless the network starts with an image of
+-- several channels (@plane@ > 0 pixels per channel): then INPUT[i] is channel
+-- i div plane of pixel i mod plane (ONNX's channel-major order), stream value
+-- (i mod plane) * pin + i div plane (one pixel of pin channels per beat), so
+-- bank (pixel mod 2) * pin + channel, row pixel div 2. Two consecutive inputs
+-- still land in two different banks.
+-- After START the beats are read in order and sent to the network through a
+-- 2-entry queue (RAM reads take a cycle; the queue keeps one beat per cycle
+-- and holds beats while the network is not ready). The output beats go into
+-- registers (2 buffers x nOut values; fine for small nOut such as MNIST's
+-- 10). Argmax (first maximum wins, as the engine) in two stages, so no long
+-- compare chain lands in one cycle: the maximum of a beat by a comparison
+-- tree (log2 pe levels; the left, lower index wins ties), registered; the
+-- next cycle compares it with the running maximum.
+--
+-- CYCLES counts the cycles from the one after START up to and including the
+-- one in which the last output beat arrives: the network's latency plus
+-- 'avalonOverhead'. A run ends (DONE, CYCLES) only when, in addition, the
+-- network has taken every input beat: a CNN may not need the last input
+-- pixels for its outputs (max pooling with floor), and the next run must not
+-- start while they are still being sent. For a dense chain the last input
+-- beat is taken long before the last output, so nothing changes there.
+module Blocks.Avalon
+  ( Header (..)
+  , nnCoreAvalon
+  , avalonOverhead
+  , coreId
+  ) where
+
+import Clash.Prelude
+import Data.Maybe (isJust, isNothing)
+
+import Blocks.Fixed (Value)
+import Blocks.Stream (Block)
+
+-- | Static values the host can read.
+data Header = Header
+  { hHash   :: BitVector 32
+  , hFrac   :: Unsigned 8
+  , hLayers :: Unsigned 8
+  , hLanes  :: Unsigned 8 -- ^ informational (nncore info): MACs of the widest layer, at most 255
+  }
+
+-- | ID register: "NNC4" (version 4 of the register map).
+coreId :: BitVector 32
+coreId = 0x4E4E4334
+
+-- | Cycles CYCLES adds to the network's latency (Gen.Clash.latency, from its
+-- first input beat to its last output beat): after START (cycle t) the first
+-- input RAM read is issued in t+1, its data enters the queue in t+2, and the
+-- network takes the first beat in t+3; CYCLES ends one cycle after the last
+-- output beat (the second argmax stage).
+avalonOverhead :: Int
+avalonOverhead = 3
+
+-- | Rows per bank and buffer: ceil(ni / 2).
+type Rows ni = Div (ni + 1) 2
+
+data RdSel pin = FromIn (Index (2 * pin)) | FromReg
+  deriving (Generic, NFDataX)
+
+data St ni pin nf pe = St
+  { sFill   :: Bool                        -- ^ input buffer the bus writes
+  , sBuf    :: Bool                        -- ^ buffer of the current / last run
+  , sBusy   :: Bool
+  , sDone   :: Bool
+  , sFetch  :: Index (ni + 1)              -- ^ next input beat to read (ni: all read)
+  , sFlight :: Maybe Bool                  -- ^ read issued last cycle: its half of the banks
+  , sQ0     :: Maybe (Vec pin Value)       -- ^ queue head: the beat on the network's input
+  , sQ1     :: Maybe (Vec pin Value)
+  , sOutIx  :: Index nf                    -- ^ next output beat
+  , sOut    :: Vec 2 (Vec nf (Vec pe Value)) -- ^ output buffers
+  , sBeatMax :: Maybe (Value, Unsigned 16, Bool)
+    -- ^ maximum of the beat that arrived last cycle, its output index, last beat?
+  , sMaxV   :: Value                       -- ^ running argmax of this run
+  , sMaxI   :: Unsigned 16
+  , sArg    :: Vec 2 (Unsigned 16)         -- ^ ARGMAX per output buffer
+  , sCycles :: Unsigned 32                 -- ^ running cycle counter
+  , sLastCy :: Unsigned 32                 -- ^ CYCLES
+  , sCount  :: Unsigned 32                 -- ^ DONE_COUNT
+  , sOutEnd :: Bool                        -- ^ the last output beat has arrived (run ends when all input is taken)
+  , sRdSel  :: RdSel pin                   -- ^ source of the read data (readLatency 1)
+  , sRdReg  :: BitVector 32
+  }
+  deriving (Generic, NFDataX)
+
+-- | The wrapper: a header, the network (input beats of pin values, ni per
+-- vector; output beats of pe values, nf per vector), then the Avalon-MM
+-- slave ports: address (words), read, write, writedata -> readdata.
+nnCoreAvalon
+  :: forall ni pin nf pe plane dom.
+     ( HiddenClockResetEnable dom
+     , KnownNat ni, KnownNat pin, KnownNat nf, KnownNat pe, KnownNat plane
+     , 1 <= ni, 1 <= pin, 1 <= nf, 1 <= pe )
+  => Header
+  -> Block dom (Vec pin Value) (Vec pe Value)
+  -> Signal dom (BitVector 12) -> Signal dom Bit -> Signal dom Bit -> Signal dom (BitVector 32)
+  -> Signal dom (BitVector 32)
+nnCoreAvalon hdr net addr _rd wr wdata = readdata
+  where
+    (rdAddr, bankWr, netIn, readdata) =
+      unbundle (mealy step s0 (bundle (addr, bitToBool <$> wr, wdata, bundle ramRd, netOut, netReady)))
+    (netOut, netReady) = net (netIn, pure True)
+
+    -- one block RAM per bank: 2 buffers x Rows ni rows, common read address
+    ramRd :: Vec (2 * pin) (Signal dom Value)
+    ramRd = map (blockRam (replicate (SNat @(2 * Rows ni)) 0) rdAddr) (unbundle bankWr)
+
+    nIn = natToNum @(ni * pin) :: Unsigned 16
+    nOut = natToNum @(nf * pe) :: Unsigned 16
+    nBanks = natToNum @(2 * pin) :: Unsigned 16
+
+    s0 :: St ni pin nf pe
+    s0 = St False False False False maxBound Nothing Nothing Nothing 0 (repeat (repeat (repeat 0)))
+            Nothing minBound 0 (repeat 0) 0 0 0 False FromReg 0
+
+    -- the first of two (value, index) pairs with the larger value (ties: the first)
+    firstMax :: (Value, Unsigned 16) -> (Value, Unsigned 16) -> (Value, Unsigned 16)
+    firstMax a b = if fst b > fst a then b else a
+
+    -- row r of buffer b
+    rowAddr :: Bool -> Unsigned 16 -> Index (2 * Rows ni)
+    rowAddr b r = (if b then natToNum @(Rows ni) else 0) + fromIntegral r
+
+    step s (a, w, wd, ram, nOutBeat, nRdy) = (s', (rdA, wrs, sQ0 s, rdData))
+      where
+        -- ---- Bus decode (as the engine) ------------------------------------
+        region = slice d11 d10 a
+        idx = unpack (zeroExtend (slice d9 d0 a)) :: Unsigned 16
+        inInput = region == 1 && idx < nIn
+        outBuf = testBit idx 9
+        outIx = idx .&. 511
+        inOutput = region == 2 && outIx < nOut
+        loI = shiftL idx 1
+        inPacked = region == 3 && loI < nIn
+        hiValid = loI + 1 < nIn
+        loHalf = unpack (slice d15 d0 wd) :: Value
+        hiHalf = unpack (slice d31 d16 wd) :: Value
+        start = w && region == 0 && idx == 1 && testBit wd 0 && not (sBusy s)
+
+        -- ---- Input bank writes (FILL buffer, any time) ---------------------
+        -- input i: bank and row of its stream value (see the module comment)
+        plane = natToNum @plane :: Unsigned 16
+        bankOf i
+          | plane == 0 = fromIntegral (i `mod` nBanks) :: Index (2 * pin)
+          | otherwise = fromIntegral (((i `mod` plane) .&. 1) * natToNum @pin + i `div` plane)
+        rowOf i
+          | plane == 0 = i `div` nBanks
+          | otherwise = (i `mod` plane) `shiftR` 1
+        wr1 i v = Just (rowAddr (sFill s) (rowOf i), v)
+        -- a single write, or a packed one (two consecutive inputs: two different banks)
+        wrs = map bankWrite indicesI
+        bankWrite j
+          | w && inInput && bankOf idx == j = wr1 idx loHalf
+          | w && inPacked && bankOf loI == j = wr1 loI loHalf
+          | w && inPacked && hiValid && bankOf (loI + 1) == j = wr1 (loI + 1) hiHalf
+          | otherwise = Nothing
+
+        -- ---- Feed: input RAM -> queue -> network ---------------------------
+        pop = isJust (sQ0 s) && nRdy
+        arrived = (\half -> selectHalf half ram) <$> sFlight s
+        (q0a, q1a) = if pop then (sQ1 s, Nothing) else (sQ0 s, sQ1 s)
+        (q0', q1') = case arrived of
+          Nothing -> (q0a, q1a)
+          Just v -> if isJust q0a then (q0a, Just v) else (Just v, Nothing)
+        occ = (if isJust q0' then 1 else 0) + (if isJust q1' then 1 else 0) :: Unsigned 2
+        fetchIx = fromIntegral (sFetch s) :: Unsigned 16
+        issue = sBusy s && sFetch s /= maxBound && occ <= 1
+        rdA
+          | sBusy s = rowAddr (sBuf s) (fetchIx `shiftR` 1)
+          | otherwise = rowAddr (sFill s) (if inInput then rowOf idx else 0)
+
+        -- ---- Collect: output beats -> output buffer, argmax stage 1 -------
+        (beatMax', outIx', out') = case nOutBeat of
+          Just beat | sBusy s ->
+            let base = fromIntegral (sOutIx s) * natToNum @pe :: Unsigned 16
+                (bv, bk) = leToPlus @1 @pe (fold firstMax (zip beat (iterateI (+ 1) 0)))
+                lastB = sOutIx s == maxBound
+                bufIx = if sBuf s then 1 else 0 :: Index 2
+             in ( Just (bv, base + bk, lastB)
+                , if lastB then 0 else sOutIx s + 1
+                , replace bufIx (replace (sOutIx s) beat (sOut s !! bufIx)) (sOut s) )
+          _ -> (Nothing, sOutIx s, sOut s)
+
+        -- ---- Argmax stage 2: the beat's maximum against the running one ----
+        (maxV', maxI', lastBeat) = case sBeatMax s of
+          Just (bv, bi, lastB) | bv > sMaxV s -> (bv, bi, lastB)
+                               | otherwise -> (sMaxV s, sMaxI s, lastB)
+          Nothing -> (sMaxV s, sMaxI s, False)
+
+        -- ---- End of a run: last output beat, and every input beat taken -----
+        allIn = sFetch s == maxBound && isNothing (sFlight s) && isNothing q0a && isNothing q1a
+        finish = sBusy s && (lastBeat || sOutEnd s) && allIn
+
+        -- ---- Registers and read data ---------------------------------------
+        status = zeroExtend (pack (sFill s, sBuf s, sDone s, sBusy s)) :: BitVector 32
+        regRead = case (region, idx) of
+          (0, 0) -> coreId
+          (0, 2) -> status
+          (0, 3) -> hHash hdr
+          (0, 4) -> zeroExtend (pack nIn)
+          (0, 5) -> zeroExtend (pack nOut)
+          (0, 6) -> pack (hLanes hdr) ++# pack (hLayers hdr) ++# (16 :: BitVector 8) ++# pack (hFrac hdr)
+          (0, 7) -> pack (sLastCy s)
+          (0, 8) -> zeroExtend (pack (sArg s !! (0 :: Int)))
+          (0, 9) -> zeroExtend (pack (sArg s !! (1 :: Int)))
+          (0, 10) -> pack (sCount s)
+          _ | inOutput ->
+                let o = outIx
+                    g = o `div` natToNum @pe
+                    k = o `mod` natToNum @pe
+                    ob = sOut s !! (if outBuf then 1 else 0 :: Index 2)
+                 in pack (resize ((ob !! g) !! k) :: Signed 32)
+          _ -> 0
+        rdSel'
+          | not (sBusy s) && inInput = FromIn (bankOf idx)
+          | otherwise = FromReg
+        rdData = case sRdSel s of
+          FromIn j -> pack (resize (ram !! j) :: Signed 32)
+          FromReg -> sRdReg s
+
+        base' = s { sQ0 = q0', sQ1 = q1'
+                  , sFlight = if issue then Just (testBit fetchIx 0) else Nothing
+                  , sFetch = if issue then sFetch s + 1 else sFetch s
+                  , sOut = out', sOutIx = outIx', sBeatMax = beatMax', sMaxV = maxV', sMaxI = maxI'
+                  , sCycles = if sBusy s then sCycles s + 1 else sCycles s
+                  , sRdSel = rdSel', sRdReg = regRead }
+
+        s'
+          | start =
+              base' { sBusy = True, sDone = False, sBuf = sFill s, sFill = not (sFill s)
+                    , sFetch = 0, sFlight = Nothing, sQ0 = Nothing, sQ1 = Nothing
+                    , sOutIx = 0, sBeatMax = Nothing, sMaxV = minBound, sMaxI = 0, sCycles = 0, sOutEnd = False }
+          | finish =
+              base' { sBusy = False, sDone = True, sLastCy = sCycles s + 1, sCount = sCount s + 1, sOutEnd = False
+                    , sArg = replace (if sBuf s then 1 else 0 :: Index 2) maxI' (sArg s) }
+          | lastBeat = base' { sOutEnd = True }
+          | otherwise = base'
+
+    -- the pin values of a beat from half h of the banks
+    selectHalf :: Bool -> Vec (2 * pin) Value -> Vec pin Value
+    selectHalf h v = let (lo, hi) = splitAt (SNat @pin) v in if h then hi else lo

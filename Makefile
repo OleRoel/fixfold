@@ -1,0 +1,207 @@
+# SPDX-FileCopyrightText: 2026 Ole Roel
+# SPDX-License-Identifier: Apache-2.0 WITH AdditionRef-fixfold-output-exception
+# fixfold: ONNX models -> fixed-point hardware (Clash -> VHDL/Verilog) and C. Design: docs/design.md.
+#
+# `make help` (the default) lists the targets: every rule with a `## description`.
+
+.DEFAULT_GOAL := help
+
+# Settings of this machine, e.g. CROSS_CC = /path/to/aarch64-none-linux-gnu-gcc (git-ignored)
+-include local.mk
+
+# Test models (tests/models/README.md). Committed: the trained MNIST networks, a CNN (0x99f60646)
+# and an MLP (0xcaf88a6b), with the golden file of the MLP (23 MNIST test images). Made by
+# scripts/test_models.py into TM_DIR: models with random weights, the MLP's operator variants.
+MODELS_DIR = tests/models
+TM_DIR     = build/models
+CNN_ONNX   = $(MODELS_DIR)/mnist_cnn.onnx
+CNN_GOLDEN = build/cnn_golden.txt
+MLP_ONNX   = $(MODELS_DIR)/mnist_mlp.onnx
+MLP_GOLDEN = $(MODELS_DIR)/mnist_golden.txt
+# Defaults: the CNN with --simd 9,8,1 (the fold that runs on the DE25-Nano), its golden file
+# computed by the reference model from the MLP golden file's inputs. check-model defaults to the
+# MLP. ONNX=, GEN_ARGS= and GOLDEN= on the command line override all of this.
+ifeq ($(origin ONNX),undefined)
+ONNX = $(CNN_ONNX)
+check-model: ONNX = $(MLP_ONNX)
+endif
+ifeq ($(origin GEN_ARGS),undefined)
+GEN_ARGS = $(if $(filter $(CNN_ONNX),$(ONNX)),--simd 9$(comma)8$(comma)1)
+endif
+ifeq ($(origin GOLDEN),undefined)
+GOLDEN = $(if $(filter $(CNN_ONNX),$(ONNX)),$(CNN_GOLDEN),$(MLP_GOLDEN))
+endif
+comma := ,
+GEN_DIR  ?= build/gen
+# top level: net (stream ports, entity net) or nncore (Avalon-MM register map, entity nn_core; docs/formats.md)
+TOP      ?= net
+TOP_MOD   = $(if $(filter nncore,$(TOP)),NNCore,Net)
+TOP_ENT   = $(if $(filter nncore,$(TOP)),nn_core,net)
+GOLDEN_VECTORS ?=
+
+RUN   = cabal run -v0 fixfold --
+CLASH = cd clash && cabal exec -v0 -- "$$(cabal list-bin -v0 exe:clash)"
+
+# GHC with the extensions of clash/fixfold-blocks.cabal (for programs that
+# use generated modules and so cannot be cabal components)
+CLASH_EXTS = BinaryLiterals ConstraintKinds DataKinds DeriveAnyClass DeriveGeneric \
+             DeriveLift FlexibleContexts KindSignatures NoStarIsType ScopedTypeVariables \
+             TemplateHaskell TupleSections TypeApplications TypeFamilies TypeOperators
+GHC_CLASH = cd clash && cabal exec -v0 -- ghc -O1 -Wall $(addprefix -X,$(CLASH_EXTS))
+
+.PHONY: help build test example-vhdl generate gen-vhdl measure measure-avalon golden golden-avalon colour-test c-test c-install-test check-core check-model ref-check inspect inspect-all clean
+
+help: ## Show this help
+	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | sort | awk 'BEGIN {FS = ":.*?## "}; {printf "\033[36m%-30s\033[0m %s\n", $$1, $$2}'
+
+build: ## Build everything: cabal build all (fixfold + clash/ block library)
+	cabal build -v0 all
+
+test: ## Simulation tests of the Clash blocks (clash/tests)
+	cabal test -v0 blocks-test --test-show-details=direct
+
+EXAMPLES := $(basename $(notdir $(wildcard clash/examples/*.hs)))
+
+example-vhdl: ## Clash -> build/vhdl/<Example>.topEntity for clash/examples/*.hs (synthesis check)
+	cd clash && cabal build -v0 exe:clash
+	@for e in $(EXAMPLES); do \
+	  rm -rf build/vhdl/$$e.topEntity; \
+	  echo "== $$e"; \
+	  ( $(CLASH) --vhdl -isrc examples/$$e.hs -fclash-hdldir ../build/vhdl ) || exit 1; \
+	done
+
+generate: build $(ONNX) ## ONNX -> build/gen/Net.hs + ROM files (GEN_ARGS, e.g. --pe 16,10 --in-beat 4)
+	$(RUN) generate $(ONNX) --out $(GEN_DIR) --top $(TOP) $(GEN_ARGS)
+
+gen-vhdl: generate ## Run generate, then Clash -> build/vhdl/<Net|NNCore>.topEntity (TOP=net|nncore)
+	cd clash && cabal build -v0 exe:clash
+	rm -rf build/vhdl/$(TOP_MOD).topEntity
+	$(CLASH) --vhdl -isrc -i$(abspath $(GEN_DIR)) $(abspath $(GEN_DIR))/$(TOP_MOD).hs -fclash-hdldir ../build/vhdl
+
+check-core: gen-vhdl ## Quartus synth/fit/timing of the generated design alone (Agilex 5, 100 MHz; TOP=net|nncore) -> build/core_check
+	./quartus/check_core.sh build/vhdl/$(TOP_MOD).topEntity $(TOP_ENT) build/core_check
+
+# Python environment of the tests (pyproject.toml; uv creates .venv on first use)
+PY = uv run -q python -W ignore::DeprecationWarning
+
+# The MLP's operator variants (ok_*: same golden vectors, bad_*: must be rejected)
+VARIANTS_DIR = $(TM_DIR)/variants
+VARIANTS = $(wildcard $(VARIANTS_DIR)/*.onnx)
+variants = $(foreach m,$(VARIANTS),$(if $(filter $(1)_%,$(notdir $(m))),$(m)))
+
+$(VARIANTS_DIR)/.done: $(MLP_ONNX) $(MLP_GOLDEN) scripts/test_models.py
+	$(PY) scripts/test_models.py variants $(MLP_ONNX) $(MLP_GOLDEN) $(VARIANTS_DIR)
+	touch $@
+
+check-model: build $(ONNX) $(VARIANTS_DIR)/.done ## Importer + quantization (Gen.Quant.forward, no Clash) against GOLDEN; also the MLP's ONNX variants
+	$(RUN) check $(ONNX) $(GOLDEN)
+	@for m in $(call variants,ok); do \
+	  printf '%-24s ' "$$(basename $$m)"; $(RUN) check $$m $(GOLDEN) | tail -1 | grep -x PASS || exit 1; done
+	@for m in $(call variants,bad); do \
+	  printf '%-24s ' "$$(basename $$m)"; \
+	  if $(RUN) check $$m $(GOLDEN) >/dev/null 2>&1; then echo "accepted, but must be rejected"; exit 1; else echo rejected; fi; done
+
+# The CNN's golden file: the reference model (fixfold golden) on the MLP golden file's inputs
+$(CNN_GOLDEN): $(CNN_ONNX) $(MLP_GOLDEN) | build
+	mkdir -p $(dir $@)
+	$(RUN) golden $(CNN_ONNX) $(MLP_GOLDEN) --out $@
+
+golden: generate $(GOLDEN) ## Simulate the generated Net.hs against GOLDEN (GOLDEN_VECTORS=N)
+	mkdir -p build/golden
+	$(GHC_CLASH) -isrc -itests -i$(abspath $(GEN_DIR)) -outputdir ../build/golden/obj \
+	  -o ../build/golden/golden-test tests/Golden.hs
+	build/golden/golden-test $(GOLDEN) $(GOLDEN_VECTORS)
+
+measure: ## Cycle counts of the generated Net.hs in GEN_DIR by simulation (generate runs it for CNNs)
+	mkdir -p build/measure
+	$(GHC_CLASH) -isrc -itests -i$(abspath $(GEN_DIR)) -outputdir ../build/measure/obj \
+	  -o ../build/measure/measure tests/Measure.hs >/dev/null
+	build/measure/measure
+
+measure-avalon: ## CYCLES of the generated NNCore.hs in GEN_DIR over the bus, by simulation (generate --top nncore runs it for CNNs)
+	mkdir -p build/measure
+	$(GHC_CLASH) -isrc -itests -i$(abspath $(GEN_DIR)) -outputdir ../build/measure/obj-avalon \
+	  -o ../build/measure/measure-avalon tests/MeasureAvalon.hs >/dev/null
+	build/measure/measure-avalon
+
+golden-avalon: TOP = nncore
+golden-avalon: generate $(GOLDEN) ## Bus-level golden test of the generated NNCore.hs (Avalon-MM register map)
+	mkdir -p build/golden
+	$(GHC_CLASH) -isrc -itests -i$(abspath $(GEN_DIR)) -outputdir ../build/golden/obj-avalon \
+	  -o ../build/golden/golden-avalon tests/GoldenAvalon.hs
+	build/golden/golden-avalon $(GOLDEN) $(GOLDEN_VECTORS)
+
+# ---- Test models with random weights (scripts/test_models.py) ----
+# c1 3x16x16 pad 1, c2 3x15x15 5x5 pad 2 with crop, c1_same = c1 with auto_pad SAME_UPPER,
+# l18 / l32 (a small colour CNN on 18x18 / 32x32), leaky3 / sigmoid / tanh (784-64-10 MLPs). Golden files:
+# fixfold's reference model on the script's input vectors; ref-check compares every golden
+# file with the script's independent numpy integer model.
+TM_RANDOM = c1 c2 c1_same l18 l32 leaky3 sigmoid tanh
+
+$(addprefix $(TM_DIR)/,$(addsuffix .onnx,$(TM_RANDOM))) &: scripts/test_models.py
+	$(PY) scripts/test_models.py models $(TM_DIR)
+
+$(TM_DIR)/golden_%.txt: $(TM_DIR)/%.onnx | build
+	$(RUN) golden $< $(TM_DIR)/inputs_$*.txt --out $@ 2>/dev/null
+
+# model:golden for ref-check
+REF_MODELS = $(foreach m,$(TM_RANDOM),$(TM_DIR)/$(m).onnx:$(TM_DIR)/golden_$(m).txt) \
+             $(MLP_ONNX):$(MLP_GOLDEN) $(CNN_ONNX):$(CNN_GOLDEN)
+
+ref-check: build $(addprefix $(TM_DIR)/golden_,$(addsuffix .txt,$(TM_RANDOM))) $(CNN_GOLDEN) ## Every test model's golden file against the independent numpy integer model (and onnxruntime in float)
+	@for e in $(REF_MODELS); do $(PY) scripts/test_models.py check $${e%%:*} $${e#*:} || exit 1; done
+	@echo "ref-check: PASS"
+
+# ---- Colour input and Conv padding (docs/design.md, "Convolutions") ----
+# Each run is model:simd ("-" = default folds).
+COLOUR_DIR  = $(TM_DIR)
+COLOUR_RUNS = c1:- c1:9,4,1 c2:- c2:25,6,1
+
+colour-test: $(addprefix $(COLOUR_DIR)/golden_,c1.txt c2.txt c1_same.txt) ## Colour input + padding: reference model vs numpy/onnxruntime, then make golden and golden-avalon per COLOUR_RUNS
+	@for m in c1 c2 c1_same; do $(PY) scripts/test_models.py check $(COLOUR_DIR)/$$m.onnx $(COLOUR_DIR)/golden_$$m.txt || exit 1; done
+	@if [ "$$(grep '^hash' $(COLOUR_DIR)/golden_c1.txt)" = "$$(grep '^hash' $(COLOUR_DIR)/golden_c1_same.txt)" ]; 	  then echo "c1_same: same hash as c1 (auto_pad SAME_UPPER = pads 1)"; 	  else echo "c1_same: another hash than c1"; exit 1; fi
+	@for r in $(COLOUR_RUNS); do 	  m=$${r%%:*}; s=$${r#*:}; a=$$([ "$$s" = - ] || echo "--simd $$s"); 	  echo "== $$m, $${a:-default folds}"; 	  for t in golden golden-avalon; do 	    log=$(COLOUR_DIR)/log-$$m-$$s-$$t.txt; 	    if $(MAKE) -s --no-print-directory $$t ONNX=$(COLOUR_DIR)/$$m.onnx GOLDEN=$(COLOUR_DIR)/golden_$$m.txt 	         GEN_DIR=build/gen-colour GEN_ARGS="$$a" > $$log 2>&1; 	    then grep -E '^(no stalls|random stalls|cycle counts|plain|bus gaps|START while)' $$log | sed 's/^/  /'; 	    else tail -20 $$log; echo "FAIL ($$log)"; exit 1; fi; 	  done; 	done
+	@echo "colour-test: PASS"
+
+# ---- The C target (Gen.C; docs/design.md, "C target") ----
+# Each model: fixfold c, then tests/c/check.c with the generated net.c against a golden file,
+# natively (CC) and for aarch64 (CROSS_CC, run under QEMU; skipped if either is missing).
+# Entries are name:model:golden; ref-check (a prerequisite) has compared every golden file with
+# the numpy integer model.
+C_DIR    = build/c
+C_MODELS = $(foreach m,c1 c2 l18 l32,$(m):$(TM_DIR)/$(m).onnx:$(TM_DIR)/golden_$(m).txt) \
+           cnn:$(CNN_ONNX):$(CNN_GOLDEN) \
+           mlp:$(MLP_ONNX):$(MLP_GOLDEN) \
+           $(foreach m,leaky3 sigmoid tanh,$(m):$(TM_DIR)/$(m).onnx:$(TM_DIR)/golden_$(m).txt)
+CC       ?= cc
+CROSS_CC ?= $(firstword $(shell command -v aarch64-none-linux-gnu-gcc aarch64-linux-gnu-gcc 2>/dev/null))
+QEMU     ?= $(firstword $(shell command -v qemu-aarch64-static qemu-aarch64 2>/dev/null))
+# the C++ check (net.h from C++) only if make's CXX (default g++) exists
+CXX_FOUND = $(shell command -v $(firstword $(CXX)) 2>/dev/null)
+
+c-test: build ref-check ## Generated C (fixfold c) against golden files, native, from C++ (CXX) and aarch64 under QEMU (CROSS_CC, QEMU)
+	@if [ -n "$(CROSS_CC)" ] && [ -n "$(QEMU)" ]; then echo "aarch64: $(CROSS_CC) under $(QEMU)"; \
+	else echo "aarch64: SKIPPED (CROSS_CC='$(CROSS_CC)' QEMU='$(QEMU)': set both to test on aarch64)"; fi
+	@if [ -n "$(CXX_FOUND)" ]; then echo "c++: $(CXX)"; else echo "c++: SKIPPED (CXX='$(CXX)' not found)"; fi
+	@mkdir -p $(C_DIR); fail=0; for e in $(C_MODELS); do \
+	  n=$${e%%:*}; r=$${e#*:}; m=$${r%%:*}; g=$${r#*:}; \
+	  RUN="$(RUN)" CC="$(CC)" CXX="$(if $(CXX_FOUND),$(CXX))" CROSS_CC="$(CROSS_CC)" QEMU="$(QEMU)" tests/c/run.sh $$n $$m $$g $(C_DIR) || fail=1; \
+	done; \
+	if [ $$fail = 0 ]; then echo "c-test: PASS"; else echo "c-test: FAIL"; exit 1; fi
+
+# The install steps on a fresh Raspberry Pi (tests/c/install.sh): what c-test generated plus
+# tests/c/check.c, no GHC, built with Debian's own gcc in an arm64 container per release.
+C_DEBIAN ?= trixie bookworm
+PODMAN   ?= podman
+
+c-install-test: c-test ## Install steps on a fresh arm64 Debian per C_DEBIAN (podman + QEMU, about 3 min for both)
+	@C_DIR="$(C_DIR)" C_MODELS="$(C_MODELS)" C_DEBIAN="$(C_DEBIAN)" PODMAN="$(PODMAN)" tests/c/install.sh
+
+inspect: build $(ONNX) ## Print the decoded graph of ONNX (default: the MNIST CNN)
+	$(RUN) inspect $(ONNX)
+
+inspect-all: build $(addprefix $(TM_DIR)/,$(addsuffix .onnx,$(TM_RANDOM))) ## Inspect every test model (tests/models, TM_DIR)
+	@for m in $(MODELS_DIR)/*.onnx $(TM_DIR)/*.onnx; do echo "== $$m"; $(RUN) inspect $$m || exit 1; echo; done
+
+clean: ## Remove dist-newstyle and build/
+	rm -rf dist-newstyle build

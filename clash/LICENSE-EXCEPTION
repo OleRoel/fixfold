@@ -1,0 +1,25 @@
+fixfold Output Exception
+
+As an additional permission to the Apache License, Version 2.0 (LICENSE), the
+copyright holders of fixfold grant you the following:
+
+1. "Output" means the files that fixfold writes when it compiles a model
+   (for example NAME.c, NAME.h, fixfold_ops.h, Net.hs, the ROM files and
+   the golden and qnet files), and anything derived from those files by a
+   compiler, HDL generator, synthesis, place-and-route or similar tool (for
+   example object code, VHDL, Verilog, netlists and bitstreams), including the
+   parts of fixfold and fixfold-blocks that this process copies or
+   translates into it.
+
+2. You may use, copy, modify and distribute Output under terms of your
+   choice, without the conditions of Section 4 of the Apache License (copy of
+   the license, notices, attribution).
+
+3. This permission covers Output only as part of a compiled model. It does not
+   cover fixfold or fixfold-blocks as source or libraries on their own;
+   those remain under the Apache License, Version 2.0.
+
+4. fixfold claims no rights in the model, its weights or its structure,
+   which come from your input.
+
+SPDX identifier of this exception: AdditionRef-fixfold-output-exception

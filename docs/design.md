@@ -1,0 +1,202 @@
+<!-- SPDX-FileCopyrightText: 2026 Ole Roel
+     SPDX-License-Identifier: Apache-2.0 WITH AdditionRef-fixfold-output-exception -->
+# fixfold design
+
+How fixfold turns an ONNX model into hardware and C, and why it is built this way. The formats
+it defines (arithmetic, network hash, golden files, ROM files, register map) are in
+[`formats.md`](formats.md).
+
+## Overview
+
+```
+model.onnx ──> Onnx.Proto / Onnx.Model ──> Onnx.Chain ──> Gen.Quant ──┬─> Gen.Clash ──> Net.hs + ROM files ──> Clash ──> VHDL / Verilog
+               protobuf decoder,           chain of       quantize,   │   (+ NNCore.hs: Avalon-MM wrapper)
+               graph as a DAG              operators      reference   ├─> Gen.C ──> NAME.c, NAME.h, fixfold_ops.h
+                                                          model, hash └─> Gen.Golden ──> golden files
+```
+
+- **Import** (`src/Onnx/`): a small protobuf decoder (no protoc), the graph as a DAG, then a
+  chain of operators: dense layers (Gemm, MatMul + Add), Conv, MaxPool, activations, with the
+  shape-only nodes (Flatten, Reshape, Identity, Dropout, a final Softmax) folded away. Anything
+  else is refused with the node and the reason.
+- **Quantization and reference model** (`src/Gen/Quant.hs`): weights and biases to Q(16-f).f,
+  and `forwardNet`, the integer model every target must match bit for bit. This module defines
+  the arithmetic; the hardware blocks and the C operators follow it.
+- **Targets**: `Gen.Clash` (hardware), `Gen.C` (processors), `Gen.Golden` (test vectors). Both
+  targets come from the same list of quantized operators.
+
+## Decisions
+
+**Quantization in the compiler.** fixfold reads a float model and quantizes it itself
+(post-training, one Q format for the whole network), so any exported PyTorch model works
+without a quantization-aware toolchain. QDQ / QLinear nodes are not read yet.
+
+**Clash instead of HLS.** The generated design is an ordinary Haskell function: it can be
+simulated cycle by cycle, tested, and compared with the reference model without a second model of
+the hardware. Layer sizes, folding factors and beat widths are type-level numbers, so layers that
+do not fit together are a compile error in the generated top level, not a simulation bug.
+
+**A library of blocks and a small generated top level.** The blocks (`clash/src/Blocks/`) are
+hand-written, parameterised Clash, each tested on its own. The generator only writes a short
+`Net.hs` that chains them, plus ROM files with the weights. Generating all of the hardware as
+text would make it large and hard to test, and a bug would have to be fixed in string
+templates. The C target is built the same way: hand-written operators in `fixfold_ops.h`, a
+generated file with the weights and one call per operator.
+
+**Streams with valid/ready, not a fixed schedule.** Every connection is a stream:
+`Signal dom (Maybe a)` forward (`Just` = valid) and `Signal dom Bool` ready backward; a beat
+moves when it is valid and ready is high. As in AXI-Stream, valid and data never depend
+combinationally on ready, and a valid beat stays unchanged until it is taken. Per-layer folding
+gives every block its own rate and latency; with a fixed schedule the generator would have to
+compute every cycle offset and redo it whenever a block's pipeline changes. With handshakes each
+block can be written and tested alone, and blocks chain in any order. The cost is one ready
+signal per block. The type has the shape of `clash-protocols`' `Df`, so a switch would be
+mechanical.
+
+**Weights in ROM files, not constant vectors.** Large constant `Vec`s make Clash's compile time
+explode. The weights go into one ROM file per layer, loaded at compile time into a `MemBlob`,
+which synthesis maps to block RAM.
+
+## Hardware
+
+### Folding
+
+A fully parallel layer (one multiplier per weight) does not scale: 784 × 64 alone would be about
+50,000 multipliers. Folding sets, per layer, how many multipliers it gets, trading throughput for
+area:
+
+- `--pe P`: outputs (neurons, or output channels of a convolution) computed in parallel. The
+  layer runs `nf = nOut / P` groups of P outputs.
+- `--simd S`: inputs per cycle for each of those outputs. The layer has `P * S` multipliers.
+- `--in-beat N`: input values per beat of the network's input stream (an image: its channels).
+
+### Dense layer (`Blocks.Dense`)
+
+- The input vector is written into a double-buffered RAM, so the next vector loads while the
+  current one is computed. Computing starts as soon as the input words it needs have arrived, so
+  the first group runs right behind the input.
+- Per group, the layer reads S inputs per cycle and multiplies them with P × S weights from its
+  ROM. The pipeline has separate stages for the products, their sum (when S > 1), the
+  accumulation (48 bit, exact) and rescale / saturate.
+- Groups run back to back: the next group reads in the cycle after the previous group's last
+  read, and finished beats wait in a short output queue sized so that a stalled consumer never
+  overflows it.
+- Cycles per vector: `max(nf * nIn / S, ni)` (ni = input beats). The latency is computed by
+  stepping through this schedule (`Gen.Clash.latency`), and the golden test checks it against the
+  simulation.
+
+### Convolutions (`Blocks.Window`)
+
+An image stream carries one pixel per beat (all channels), in raster order. A convolution is
+
+```
+[pad] |> slidingWindow |> dense |> activation |> [collect]
+```
+
+- `pad` puts a border of p zero pixels around the image without taking input beats.
+- `slidingWindow` keeps the last `(k-1)·w + k` pixels in a shift register and emits one beat per
+  output pixel with its k·k·c inputs.
+- `dense` is the same folded dense block, applying the same weights to every window (the
+  generator reorders the ONNX weights `[o][c][i][j]` to the window order). No new arithmetic,
+  so the dense block's bit-exactness carries over.
+- `collect` joins the nf groups of P channels into one output pixel.
+- `maxPool` keeps one row of partial maxima; rows and columns that do not fill a window are
+  dropped (floor).
+- **Used region:** the generator computes backwards which rows and columns each operator's
+  successors actually use (pooling with floor drops some), and the window block computes only
+  those. Nothing then runs after the network's last output, so the cycle count of an inference
+  does not depend on when the next one starts, and the network is faster.
+- A dense layer after the last image operator reads the stream's pixel-major order; the
+  generator permutes its weight columns from ONNX's channel-major order.
+
+The window registers stay small for the image sizes in scope (a few kbit at 32 × 32); large
+images would need line buffers in block RAM.
+
+### Activations (`Blocks.Act`)
+
+ReLU and LeakyReLU (slope 2^-k, a shift) are a few gates. Sigmoid and Tanh are a 1024-entry
+table per element of a beat (about 90 ALMs each on the Agilex 5); the generator writes the
+tables into `Net.hs`.
+
+### Cycle counts
+
+For dense chains the generator computes latency and throughput. For CNNs it measures them: it
+writes the design, simulates one vector (`make measure`, and over the bus with `--top nncore`),
+then writes the files again with the measured values, which the generated module exports and
+the golden tests check.
+
+### Avalon-MM wrapper (`Blocks.Avalon`, `--top nncore`)
+
+For a host processor: a register map with double-buffered inputs and outputs, an argmax, and a
+cycle counter (`formats.md`, section 5). Inputs are kept in ONNX's order on the bus; for a
+colour image the wrapper writes each value to the stream's pixel-major position. A run ends only
+when the network has taken every input beat, so unused input pixels cannot leak into the next
+run.
+
+## C target
+
+- `fixfold_ops.h` holds the operators (`fixfold_dense`, `fixfold_conv2d`, `fixfold_maxpool`,
+  the activations) as always-inlined C11 functions with the shapes as parameters. Since every
+  call has constant shapes, the compiler specialises each one.
+- The generated `NAME.c` holds the weights as `static const` arrays, the buffers, and
+  `NAME_forward` with one call per operator; `NAME.h` is callable from C and C++. No heap, no
+  library beyond the C standard headers.
+- `fixfold_conv2d` copies the input into a zero-padded buffer, then applies each weight to a
+  whole output row (`acc[x] += in[..][x + j] * w`). That inner loop vectorises, and was 1.5-3×
+  faster on a PC than the six nested loops of the definition (on arm64, Debian's gcc vectorises it
+  at `-O2` only for rows of a multiple of 8, otherwise at `-O3`). Unrolling with the weights as constants was measured and not adopted: slower
+  with gcc, and the code grows with the number of weights.
+- The accumulation is int64 and exact, so the loop order does not change any result.
+- `fixfold_ops.h` carries a hash of itself; every `NAME.c` checks it at compile time, so a
+  network builds only with the operators it was generated for.
+
+## Verification
+
+Every target is checked against golden files, and every golden file against a model that does
+not share fixfold's code:
+
+| Check | What | Command |
+|---|---|---|
+| Blocks | each block under 7 stall patterns (random on both sides), the hold rule of the stream protocol, cycle budgets; against list references of the integer formulas | `make test` |
+| Importer | the MLP rebuilt as other ONNX graphs (MatMul + Add, Flatten, Reshape, Constant, alpha/beta, Softmax) must import to the same hash; unsupported graphs must be refused | `make check-model` |
+| Golden files | an independent numpy integer model (`scripts/test_models.py`) gives the same outputs bit for bit; onnxruntime in float gives the same argmax up to near ties | `make ref-check` |
+| Hardware | the generated design, simulated cycle by cycle, with and without stalls, against the golden file; cycle counts as generated | `make golden` |
+| Hardware over the bus | the Avalon wrapper with a host's bus sequence (packed and single writes, bus gaps, START while busy) | `make golden-avalon` |
+| C | the generated C, natively, from C++, and for aarch64 under QEMU; also with Debian's own gcc in fresh arm64 containers | `make c-test`, `make c-install-test` |
+| Synthesis | Quartus alone: resources and timing at 100 MHz on the Agilex 5 | `make check-core` |
+
+Test models: two trained MNIST networks (`tests/models/`) and models with random weights made by
+`scripts/test_models.py` (colour input, padding, odd sizes, LeakyReLU, Sigmoid, Tanh).
+
+## Results
+
+MNIST MLP 784-64-10 (Q8.8), default fold (pe 64 and 10, one input per beat): 74 multipliers
+(37 DSP blocks on the Agilex 5), 784 cycles per vector, latency 857 cycles (8.6 µs at 100 MHz),
+about 4,400 ALMs for the design alone (`make check-core`).
+
+MNIST CNN (conv 3×3 8, pool, conv 3×3 16, pool, dense 10; 5,258 parameters), latency in cycles
+by `--simd` per layer:
+
+| `--simd` | Multipliers | Latency | µs at 100 MHz |
+|---|---|---|---|
+| 1,1,1 | 34 | 8,812 | 88 |
+| 3,4,1 | 98 | 2,586 | 26 |
+| 9,8,1 | 210 | 1,220 | 12.2 |
+
+With 9,8,1 the 784 input beats are the limit (98 DSP blocks, about 6,900 ALMs, 100 MHz met). On the board (SiliconBrain, DE25-Nano): 12.2 µs
+per inference, 10,000 of 10,000 MNIST test images bit-exact against the C reference, timing met.
+
+Generated C on a PC (gcc `-O2`): the MLP in about 6.5 µs, the MNIST CNN in about 47 µs per
+inference.
+
+## Limits and next steps
+
+- Graphs must be chains: no branches, no residual Add, no concatenation.
+- Conv: square kernel, stride 1, same padding on all sides, no groups or dilation. MaxPool:
+  kernel = stride, no padding.
+- One Q format for the whole network, 16-bit values; post-training quantization only.
+- The Avalon wrapper takes at most 1024 inputs (a wider register map would be an interface
+  change); the C target has no such limit.
+- Window shift registers, not line buffers: fine for small images, not for whole camera frames.
+- Likely next: BatchNorm folded into Conv at export, stride 2 and residual Add when a model needs
+  them, QDQ import, Sigmoid / Tanh tables in block RAM.

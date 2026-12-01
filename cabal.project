@@ -1,0 +1,9 @@
+packages: . clash
+
+-- The Clash version the blocks and the generated code are tested with.
+constraints:
+    clash-prelude == 1.10.2
+  , clash-lib     == 1.10.2
+  , clash-ghc     == 1.10.2
+
+write-ghc-environment-files: never

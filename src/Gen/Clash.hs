@@ -1,0 +1,595 @@
+-- SPDX-FileCopyrightText: 2026 Ole Roel
+-- SPDX-License-Identifier: Apache-2.0 WITH AdditionRef-fixfold-output-exception
+-- | Writes the generated part of a design (docs/design.md, "Decisions"): one Clash
+-- module with the top level, which wires the hand-written blocks of
+-- clash/src/Blocks in layer order, plus two ROM files per dense layer or
+-- convolution.
+--
+-- CNNs: a convolution becomes @slidingWindow |> dense |> act
+-- |> collect@, with @pad@ in front when it pads (its weights reordered to the window order of
+-- 'Blocks.Window'), max pooling @maxPool@; a dense layer after an image reads
+-- one pixel (all channels) per beat, so its weight columns are reordered from
+-- ONNX's channel-major (c, y, x) to the stream's pixel-major (y, x, c). The
+-- cycle counts of a CNN are not computed here: 'Opts' takes them as measured
+-- in simulation (fixfold generate does that itself, see app/Main.hs).
+--
+-- The generated module is compiled with the blocks on the include path:
+--
+-- > clash --vhdl -i<fixfold>/clash/src <out>/Net.hs
+module Gen.Clash
+  ( Opts (..)
+  , Top (..)
+  , Fold (..)
+  , Stage (..)
+  , plan
+  , render
+  , isCnn
+  , macFolds
+  , cyclesPerVector
+  , latency
+  , netLatency
+  , netThroughput
+  , nncoreCycles
+  , coreCycles
+  , goldenCopy
+  , describeStage
+  ) where
+
+import Control.Monad (when)
+import Data.List (intercalate)
+import qualified Data.Vector.Unboxed as U
+import Numeric (showHex)
+
+import Gen.Golden (Golden (..), parseGolden, renderGolden)
+import Gen.Quant (QConv (..), QLayer (..), QOp (..), actTable, convOutH, convOutW, netHashOps, qOpIn)
+import Onnx.Chain (Act (..), actName)
+
+data Opts = Opts
+  { oFrac   :: Int         -- ^ fractional bits f
+  , oInBeat :: Maybe Int   -- ^ input values per beat of the first layer (default: 1; an image: its channels)
+  , oPe     :: Maybe [Int] -- ^ neurons in parallel per layer (default: all, pe = nOut)
+  , oSimd   :: Maybe [Int] -- ^ inputs per cycle per layer (default: 1)
+  , oModule :: String      -- ^ name of the generated module (and its file)
+  , oTop    :: Top         -- ^ top level(s) to write
+  , oSource :: String      -- ^ model file, for the header comment
+  , oCycles :: Maybe (Int, Int)
+    -- ^ CNNs: (latency, cycles per vector) measured in simulation; Nothing: not yet
+    -- measured (both written as 0)
+  , oCoreCycles :: Maybe Int
+    -- ^ CNNs with --top nncore: CYCLES measured over the bus (with backpressure the
+    -- wrapper's input queue loses cycles, so it is more than latency + overhead)
+  }
+
+-- | Which top level the design gets. 'TopNet': the stream top level in the
+-- network module (entity named after it). 'TopNNCore': in addition module
+-- NNCore, the network behind the Avalon-MM register map of 'Blocks.Avalon'
+-- (docs/formats.md, section 5), entity @nn_core@, and a @core@ function
+-- for simulation.
+data Top = TopNet | TopNNCore
+  deriving (Eq, Show)
+
+-- | Fold of one dense layer, as the type parameters of 'Blocks.Dense.dense':
+-- input in @ni@ beats of @pin@ = q * s values, @s@ of them per cycle; output
+-- in @nf@ beats of @pe@. pe * s multipliers.
+data Fold = Fold {fNi, fPin, fNf, fPe, fS :: Int}
+  deriving (Show)
+
+-- | One group of blocks in the generated chain.
+data Stage
+  = SDense QLayer Fold
+    -- ^ dense layer, weights in the stream's input order
+  | SConv Int Int Int Int Int (Int, Int) QLayer Fold
+    -- ^ convolution k with zero padding p on the stream's h x w x c image:
+    -- @[pad |>] slidingWindow |> dense@ with the layer in window order (k*k*c
+    -- inputs, one output per channel); only the top-left (ho, wo) outputs are
+    -- computed (the ones later layers use)
+  | SPool Int Int Int Int
+    -- ^ max pooling k on an h x w image of c channels
+
+-- | Where the stream stands between two stages: flat beats of a width, or an
+-- image (c channels per pixel beat, h x w).
+data Shape = Flat Int | Img Int Int Int
+
+isCnn :: [Stage] -> Bool
+isCnn = any (\st -> case st of SDense {} -> False; _ -> True)
+
+-- | The folds of the layers with multipliers (dense layers and convolutions).
+macFolds :: [Stage] -> [Fold]
+macFolds sts = [fd | st <- sts, Just fd <- [foldOf st]]
+  where
+    foldOf (SDense _ fd) = Just fd
+    foldOf (SConv _ _ _ _ _ _ _ fd) = Just fd
+    foldOf SPool {} = Nothing
+
+-- | The stages of a network, with a fold for every dense layer and
+-- convolution (in order: --pe and --simd give one value per such layer).
+-- A dense layer's beat width is the previous layer's pe (the first one's
+-- --in-beat), after an image it is one pixel (c values).
+plan :: Opts -> [QOp] -> Either String [Stage]
+plan o ops = do
+  pes <- perLayer "--pe" [n | op <- ops, Just n <- [macOuts op]] (oPe o)
+  ss <- perLayer "--simd" [1 | op <- ops, Just _ <- [macOuts op]] (oSimd o)
+  start <- case ops of
+    QDense _ : _ -> Right (Flat (maybe 1 id (oInBeat o)))
+    QConvOp c : _ -> image (qcC c) (qcH c) (qcW c)
+    QPool c h w _ : _ -> image c h w
+    [] -> Left "no layers"
+  sts <- go 0 start (zip pes ss) (zip ops (needed ops))
+  case reverse sts of
+    SDense {} : _ -> Right sts
+    _ -> Left "the network must end with a dense layer (the generator puts out flat beats)"
+  where
+    nMac = length [() | op <- ops, Just _ <- [macOuts op]]
+    macOuts (QDense l) = Just (qOut l)
+    macOuts (QConvOp c) = Just (qcO c)
+    macOuts QPool {} = Nothing
+    image c h w = case oInBeat o of
+      Just n | n /= c ->
+        Left ("--in-beat " ++ show n ++ ": a network that starts with an image takes one pixel per beat (--in-beat "
+              ++ show c ++ ", its channels; the default)")
+      _ -> Right (Img c h w)
+    -- The stream's image may be smaller than ONNX's (the rows and columns no
+    -- later layer uses are not computed, see 'needed'); a dense layer always
+    -- gets the whole image.
+    go :: Int -> Shape -> [(Int, Int)] -> [(QOp, (Int, Int))] -> Either String [Stage]
+    go _ _ _ [] = Right []
+    go k sh fs ((op, (nh, nw)) : rest) = case (op, sh, fs) of
+      (QDense l, Flat pin, (pe, s) : fs') -> do
+        fd <- fold k l pin pe s
+        (SDense l fd :) <$> go (k + 1) (Flat pe) fs' rest
+      (QDense l, Img c h w, (pe, s) : fs')
+        | c * h * w /= qIn l -> Left (layerName k ++ ": internal: the stream has " ++ show (c, h, w) ++ ", the layer " ++ show (qIn l) ++ " inputs")
+        | otherwise -> do
+            fd <- fold k l c pe s
+            (SDense (pixelMajor c h w l) fd :) <$> go (k + 1) (Flat pe) fs' rest
+      (QConvOp cv, Img c h w, (pe, s) : fs') -> do
+        let kk = qcK cv
+            l = windowOrder cv
+        fd <- fold k l (kk * kk * c) pe s
+        (SConv kk (qcP cv) h w c (nh, nw) l fd :) <$> go (k + 1) (Img (qcO cv) nh nw) fs' rest
+      (QConvOp _, Flat _, _) -> Left (layerName k ++ ": a convolution after a dense layer is not supported")
+      (QPool c _ _ kk, Img _ h w, _) -> (SPool kk h w c :) <$> go k (Img c (h `div` kk) (w `div` kk)) fs rest
+      (QPool {}, Flat _, _) -> Left "max pooling after a dense layer is not supported"
+      (_, _, []) -> Left "internal: more layers than folds"
+    perLayer opt def given = case given of
+      Nothing -> Right def
+      Just vs
+        | length vs == nMac -> Right vs
+        | otherwise -> Left (opt ++ " gives " ++ show (length vs) ++ " values for " ++ show nMac ++ " layers")
+    fold k l pin pe s
+      | pin < 1 || pe < 1 || s < 1 = Left (layerName k ++ ": beat widths and --simd must be at least 1")
+      | pin `mod` s /= 0 =
+          Left (layerName k ++ ": --simd " ++ show s ++ " does not divide the input beat width " ++ show pin
+                ++ " (" ++ (if k == 0 then "--in-beat" else "the pe of the layer before") ++ ")")
+      | qIn l `mod` pin /= 0 =
+          Left (layerName k ++ ": " ++ show (qIn l) ++ " inputs do not split into beats of " ++ show pin
+                ++ " (the beat width is " ++ (if k == 0 then "--in-beat" else "the pe of the layer before") ++ ")")
+      | qOut l `mod` pe /= 0 =
+          Left (layerName k ++ ": pe = " ++ show pe ++ " does not divide " ++ show (qOut l) ++ " outputs (choose one of "
+                ++ intercalate ", " (map show (divisors (qOut l))) ++ ")")
+      | otherwise = Right (Fold (qIn l `div` pin) pin (qOut l `div` pe) pe s)
+    divisors n = [d | d <- [1 .. n], n `mod` d == 0]
+
+-- | Per operator the (rows, columns) of its output that later layers use,
+-- from the end: a dense layer uses its whole input image, a k x k pooling
+-- (stride k, floor) uses k times its used outputs, a k x k convolution
+-- (stride 1) its used outputs + k - 1, less its top / left padding p (at most
+-- the whole image: the rows below are then the bottom padding). E.g. MNIST network A: conv 28 -> 26,
+-- pool -> 13, conv -> 11, pool -> 5 (floor) needs only 10 x 10 of the second
+-- convolution, 12 x 12 of the first pooling, 24 x 24 of the first
+-- convolution. (0, 0) for dense layers.
+needed :: [QOp] -> [(Int, Int)]
+needed = snd . foldr step (Nothing, [])
+  where
+    step op (req, acc) = case op of
+      QDense _ -> (Nothing, (0, 0) : acc)
+      QPool _ h w k ->
+        let (nh, nw) = maybe (h `div` k, w `div` k) id req
+         in (Just (nh * k, nw * k), (nh, nw) : acc)
+      QConvOp c ->
+        let (k, p) = (qcK c, qcP c)
+            (nh, nw) = maybe (convOutH c, convOutW c) id req
+         in (Just (min (qcH c) (nh + k - 1 - p), min (qcW c) (nw + k - 1 - p)), (nh, nw) : acc)
+
+-- | A convolution as a dense layer on its windows: input (i*k + j)*c + ch
+-- (window order of 'Blocks.Window') from ONNX's weight [o][ch][i][j].
+windowOrder :: QConv -> QLayer
+windowOrder (QConv c _ _ o k _ act wt b) = QLayer n o act (U.generate (o * n) w') b
+  where
+    n = k * k * c
+    w' ix =
+      let (oc, col) = ix `divMod` n
+          (pos, ch) = col `divMod` c
+          (i, j) = pos `divMod` k
+       in wt U.! (((oc * c + ch) * k + i) * k + j)
+
+-- | A dense layer after an image: input (y*w + x)*c + ch of the stream
+-- (pixel major) from ONNX's Flatten order ch*h*w + y*w + x.
+pixelMajor :: Int -> Int -> Int -> QLayer -> QLayer
+pixelMajor c h w l = l {qW = U.generate (qOut l * n) w'}
+  where
+    n = c * h * w
+    w' ix =
+      let (o, col) = ix `divMod` n
+          (pos, ch) = col `divMod` c
+       in qW l U.! (o * n + ch * h * w + pos)
+
+-- | Cycles between vectors of one layer without stalls (its throughput, see
+-- 'Blocks.Dense': the groups follow each other without a gap, and loading
+-- overlaps with computing the vector before).
+cyclesPerVector :: Fold -> Int
+cyclesPerVector fd = max (fNf fd * (fNi fd * fPin fd `div` fS fd)) (fNi fd)
+
+-- | Pipeline stages of 'Blocks.Dense' after a group's last read ('Blocks.Dense.stages').
+stagesOf :: Fold -> Int
+stagesOf fd = if fS fd == 1 then 4 else 5
+
+-- | Cycles from the first input beat of a vector to the last output beat of
+-- the network, inclusive, when the source delivers one beat per cycle and the
+-- sink is always ready. Steps through the schedule of 'Blocks.Dense' for one
+-- vector (computing starts on the partly loaded input):
+--
+-- * input beat w accepted in cycle a(w) can be read from cycle a(w) + 1 on;
+-- * one read (slice) per cycle; group g's beat is taken @stages@ cycles after
+--   its last read, and group g+1 reads from the cycle after that last read
+--   (the output queue of 'Blocks.Dense' is deep enough for that);
+-- * a layer's output beats are the next layer's input beats.
+latency :: [Fold] -> Int
+latency folds = case folds of
+  [] -> 0
+  f0 : _ -> U.last (foldl (flip layerOut) (U.enumFromN 0 (fNi f0)) folds) + 1
+
+-- | Cycles in which a layer's output beats are taken, given those of its input beats.
+layerOut :: Fold -> U.Vector Int -> U.Vector Int
+layerOut fd arr = U.fromList (groups (fNf fd) (U.head arr + 1))
+  where
+    q = fPin fd `div` fS fd
+    rdWords = [w | w <- [0 .. fNi fd - 1], _ <- [1 .. q]] -- input word of every read of a group
+    groups :: Int -> Int -> [Int]
+    groups 0 _ = []
+    groups n t0 =
+      let lastRead = foldl (\t w -> max (t + 1) (arr U.! w + 1)) (t0 - 1) rdWords
+       in lastRead + stagesOf fd : groups (n - 1) (lastRead + 1)
+
+-- | Blocks.Avalon.avalonOverhead (this package has no Clash dependency;
+-- make golden-avalon fails if the two differ).
+avalonOverheadCycles :: Int
+avalonOverheadCycles = 3
+
+-- | Latency of the network (see 'latency'): computed for dense chains, the
+-- measured value for CNNs (0 while not measured).
+netLatency :: Opts -> [Stage] -> Int
+netLatency o sts
+  | isCnn sts = maybe 0 fst (oCycles o)
+  | otherwise = latency (macFolds sts)
+
+-- | Cycles between vectors without stalls: the slowest layer for dense
+-- chains, measured for CNNs (0 while not measured).
+netThroughput :: Opts -> [Stage] -> Int
+netThroughput o sts
+  | isCnn sts = maybe 0 snd (oCycles o)
+  | otherwise = maximum (map cyclesPerVector (macFolds sts))
+
+-- | CYCLES of the nn_core top level ('TopNNCore') for every inference of a
+-- dense chain (computed): latency + the wrapper's overhead.
+nncoreCycles :: Int -> Int
+nncoreCycles lat = lat + avalonOverheadCycles
+
+-- | CYCLES of the nn_core top level: computed for dense chains, measured
+-- over the bus for CNNs (0 while not measured).
+coreCycles :: Opts -> [Stage] -> Int
+coreCycles o sts
+  | isCnn sts = maybe 0 id (oCoreCycles o)
+  | otherwise = nncoreCycles (netLatency o sts)
+
+-- | A golden file for the nn_core top level (docs/formats.md, section 3),
+-- with the core's @cycles@ (CYCLES) and @lanes@ (its widest layer's MACs).
+-- If the file's hash is the network's, its vectors are kept; otherwise the
+-- outputs are computed from the file's inputs ('renderGolden'), which must
+-- have the network's number of inputs.
+goldenCopy :: Int -> [QOp] -> [Stage] -> Int -> String -> Either String String
+goldenCopy frac ops sts cycles txt
+  | [h | ["hash", h] <- map words ls] == [want] = Right (unlines (map fix ls))
+  | otherwise = do
+      g <- parseGolden txt
+      let xs = [x | (x, _, _) <- gVectors g]
+          nIn = case ops of op : _ -> qOpIn op; [] -> 0
+      when (any ((/= nIn) . length) xs) $
+        Left ("its input vectors do not have the network's " ++ show nIn ++ " inputs")
+      Right (unlines (map fix (lines (renderGolden frac ops xs))))
+  where
+    want = "0x" ++ showHex (netHashOps frac ops) ""
+    ls = lines txt
+    fix l = case words l of
+      ["cycles", _] -> "cycles " ++ show cycles
+      ["lanes", _] -> "lanes " ++ show (maximum [fPe fd * fS fd | fd <- macFolds sts])
+      _ -> l
+
+-- | One line on a stage (generate's report).
+describeStage :: Int -> Stage -> String
+describeStage k st = case st of
+  SDense l fd ->
+    layerName k ++ ": dense " ++ show (qIn l) ++ " -> " ++ show (qOut l) ++ " " ++ actName (qAct l)
+      ++ ", in " ++ show (fNi fd) ++ " x " ++ show (fPin fd) ++ ", pe " ++ show (fPe fd) ++ " x " ++ show (fNf fd)
+      ++ " groups, simd " ++ show (fS fd) ++ " (" ++ show (fPe fd * fS fd) ++ " MACs), "
+      ++ show (cyclesPerVector fd) ++ " cycles per vector"
+  SConv kk p h w c (ho, wo) l fd ->
+    layerName k ++ ": conv " ++ show kk ++ "x" ++ show kk ++ padText p ++ ", " ++ show c ++ "x" ++ show h ++ "x" ++ show w
+      ++ " -> " ++ show (qOut l) ++ "x" ++ show ho ++ "x" ++ show wo ++ " " ++ actName (qAct l) ++ ", pe " ++ show (fPe fd) ++ " x " ++ show (fNf fd)
+      ++ " groups, simd " ++ show (fS fd) ++ " (" ++ show (fPe fd * fS fd) ++ " MACs), "
+      ++ show (cyclesPerVector fd) ++ " cycles per pixel, " ++ show (ho * wo) ++ " pixels"
+      ++ (let (fh, fw) = (h + 2 * p - kk + 1, w + 2 * p - kk + 1)
+           in if (ho, wo) /= (fh, fw) then " (of " ++ show (fh * fw) ++ ": the rest is not used)" else "")
+  SPool kk h w c -> "maxpool " ++ show kk ++ "x" ++ show kk ++ " on " ++ show c ++ "x" ++ show h ++ "x" ++ show w
+
+-- | " pad p" for a padded convolution.
+padText :: Int -> String
+padText p = if p > 0 then " pad " ++ show p else ""
+
+layerName :: Int -> String
+layerName k = "layer " ++ show k
+
+-- | The files of the design: (file name, contents).
+render :: Opts -> [QOp] -> [Stage] -> [(FilePath, String)]
+render o ops sts =
+  (oModule o ++ ".hs", top)
+    : [("NNCore.hs", nncore) | oTop o == TopNNCore]
+    ++ concat [[(romName k "weights", weightRom l fd), (romName k "biases", biasRom l fd)] | (k, l, fd) <- zip3 [0 ..] layers folds]
+  where
+    -- the layers with multipliers, as dense layers in the stream's order, and their folds
+    macs = [(l, fd) | st <- sts, Just (l, fd) <- [mac st]]
+    mac (SDense l fd) = Just (l, fd)
+    mac (SConv _ _ _ _ _ _ l fd) = Just (l, fd)
+    mac SPool {} = Nothing
+    layers = map fst macs
+    folds = map snd macs
+    lat = netLatency o sts
+    cnn = isCnn sts
+    nncore = unlines
+      [ "{-# LANGUAGE NoImplicitPrelude #-}"
+      , ""
+      , "-- | Generated by fixfold from " ++ oSource o ++ ". Do not edit."
+      , "-- Output of fixfold: use it, and the hardware built from it, under terms of your choice"
+      , "-- (fixfold Output Exception)."
+      , "--"
+      , "-- The network of " ++ oModule o ++ " behind fixfold's Avalon-MM register map"
+      , "-- (Blocks.Avalon, docs/formats.md section 5): entity nn_core, a 32-bit slave with"
+      , "-- 12-bit word addresses, read latency 1."
+      , if cnn
+          then "-- CYCLES of every inference: " ++ show (coreCycles o sts) ++ " (measured over the bus; network latency "
+                 ++ show lat ++ ", plus the wrapper's queue under backpressure)."
+          else "-- CYCLES of every inference: " ++ show (nncoreCycles lat) ++ " (network latency " ++ show lat
+                 ++ " + Blocks.Avalon.avalonOverhead)."
+      , "module NNCore (topEntity, core, expectedCycles, cyclesMeasured) where"
+      , ""
+      , "import Clash.Prelude"
+      , ""
+      , "import Blocks.Avalon (Header (..), nnCoreAvalon)"
+      , "import Blocks.Domain (Dom100)"
+      , "import qualified " ++ oModule o ++ " as N"
+      , ""
+      , if cnn
+          then "-- | CYCLES register value of every inference, measured over the bus (make measure-avalon)"
+          else "-- | CYCLES register value of every inference: N.latencyCycles + Blocks.Avalon.avalonOverhead"
+      , "-- (a literal, so build scripts can read it; make golden-avalon checks both)."
+      , "expectedCycles :: Int"
+      , "expectedCycles = " ++ show (coreCycles o sts)
+      , ""
+      , "-- | Whether expectedCycles was measured (CNN) rather than computed from N.latencyCycles."
+      , "cyclesMeasured :: Bool"
+      , "cyclesMeasured = " ++ show cnn
+      , ""
+      , "core"
+      , "  :: HiddenClockResetEnable dom"
+      , "  => Signal dom (BitVector 12) -> Signal dom Bit -> Signal dom Bit"
+      , "  -> Signal dom (BitVector 32) -> Signal dom (BitVector 32)"
+      , "core = nnCoreAvalon @N.InBeats @_ @N.OutBeats @_ @N.InPlane hdr N.net"
+      , "  where"
+      , "    hdr = Header (fromInteger N.netHash) (fromIntegral N.fracBits) (fromIntegral N.layerCount)"
+      , "                 (fromIntegral (min 255 N.maxMacs))"
+      , ""
+      , "topEntity"
+      , "  :: Clock Dom100 -> Reset Dom100"
+      , "  -> Signal Dom100 (BitVector 12) -> Signal Dom100 Bit -> Signal Dom100 Bit"
+      , "  -> Signal Dom100 (BitVector 32) -> Signal Dom100 (BitVector 32)"
+      , "topEntity clk rst = withClockResetEnable clk rst enableGen core"
+      , "{-# OPAQUE topEntity #-}"
+      , "{-# ANN topEntity"
+      , "  (Synthesize"
+      , "    { t_name   = \"nn_core\""
+      , "    , t_inputs = [ PortName \"clk\", PortName \"reset\""
+      , "                 , PortName \"avs_address\", PortName \"avs_read\""
+      , "                 , PortName \"avs_write\", PortName \"avs_writedata\" ]"
+      , "    , t_output = PortName \"avs_readdata\""
+      , "    }) #-}"
+      ]
+    romName :: Int -> String -> FilePath
+    romName k what = oModule o ++ ".layer" ++ show k ++ "." ++ what
+    hash = netHashOps (oFrac o) ops
+    -- (plan: at least one stage, the last one dense)
+    lastF = case reverse folds of
+      f : _ -> f
+      [] -> error "render: no layers"
+    -- a multi-channel input image: ONNX's input order is channel-major, the
+    -- stream's pixel-major (InPlane, see the generated comment)
+    inPlane = case sts of
+      SConv _ _ h w c _ _ _ : _ | c > 1 -> h * w
+      SPool _ h w c : _ | c > 1 -> h * w
+      _ -> 0 :: Int
+    (inBeats, inWidth) = case sts of
+      SDense _ fd : _ -> (fNi fd, fPin fd)
+      SConv _ _ h w c _ _ _ : _ -> (h * w, c)
+      SPool _ h w c : _ -> (h * w, c)
+      [] -> error "render: no layers"
+    acts = map qAct layers
+    actImports =
+      [ n | (n, used) <- [ ("actS", any (/= Linear) acts), ("leakyRelu", any isLeaky acts)
+                         , ("lutAct", not (null tableActs)), ("relu", ReLU `elem` acts) ], used ]
+    tableActs = [a | a <- [Sigmoid, Tanh], a `elem` acts]
+    tableName a = actName a ++ "Table"
+    tableLines = concat
+      [ [ ""
+        , "-- | " ++ actName a ++ " table (Gen.Quant.actTable, Blocks.Act.lutAct): 1024 entries over [-8, 8)."
+        , tableName a ++ " :: Vec 1024 Value"
+        , tableName a ++ " = $(listToVecTH ([" ++ intercalate ", " (map show (U.toList tb)) ++ "] :: [Value]))" ]
+      | a <- tableActs, Just tb <- [actTable (oFrac o) a] ]
+    isLeaky a = case a of LeakyReLU _ -> True; _ -> False
+    windowImports =
+      [ n | (n, used) <- [ ("collect", or [fNf fd > 1 | SConv _ _ _ _ _ _ _ fd <- sts]), ("maxPool", or [True | SPool {} <- sts])
+                         , ("pad", or [p > 0 | SConv _ p _ _ _ _ _ _ <- sts])
+                         , ("slidingWindow", or [not (cropped st) | st@SConv {} <- sts])
+                         , ("slidingWindowCrop", or [cropped st | st@SConv {} <- sts]) ], used ]
+    cropped (SConv kk p h w _ (ho, wo) _ _) = (ho, wo) /= (h + 2 * p - kk + 1, w + 2 * p - kk + 1)
+    cropped _ = False
+    inT = "Vec " ++ show inWidth ++ " Value"
+    outT = "Vec " ++ show (fPe lastF) ++ " Value"
+
+    top = unlines $
+      [ "{-# LANGUAGE NoImplicitPrelude #-}"
+      , "{-# OPTIONS_GHC -fplugin GHC.TypeLits.Normalise #-}"
+      , "{-# OPTIONS_GHC -fplugin GHC.TypeLits.KnownNat.Solver #-}"
+      , ""
+      , "-- | Generated by fixfold from " ++ oSource o ++ ". Do not edit."
+      , "-- Output of fixfold: use it, and the hardware built from it, under terms of your choice"
+      , "-- (fixfold Output Exception)."
+      , "--"
+      , "-- Q" ++ show (16 - oFrac o) ++ "." ++ show (oFrac o) ++ ", network hash 0x" ++ showHex hash "" ++ " (docs/formats.md)."
+      , "-- Input: " ++ show inBeats ++ " beats of width " ++ show inWidth ++ " per vector; output: "
+          ++ show (fNf lastF) ++ " beats of width " ++ show (fPe lastF) ++ "."
+      , "--"
+      ]
+      ++ headerLines
+      ++ [ "module " ++ oModule o
+             ++ " (topEntity, net, InBeats, OutBeats, InPlane, netHash, fracBits, layerCount, maxMacs, throughputCycles, latencyCycles) where"
+         , ""
+         , "import Clash.Prelude"
+         , ""
+         ]
+      ++ [ "import Blocks.Act (" ++ intercalate ", " actImports ++ ")" | not (null actImports) ]
+      ++ [ "import Blocks.Dense (dense)"
+         , "import Blocks.Domain (Dom100)"
+         , "import Blocks.Fixed (Value)"
+         , "import Blocks.Rom (blobRom, loadRom)"
+         , "import Blocks.Stream (Block, (|>))"
+         ]
+      ++ [ "import Blocks.Window (" ++ intercalate ", " windowImports ++ ")" | not (null windowImports) ]
+      ++ [ ""
+         , "net :: HiddenClockResetEnable dom => Block dom (" ++ inT ++ ") (" ++ outT ++ ")"
+         , "net ="
+         ]
+      ++ stageLines
+      ++ tableLines
+      ++ [ ""
+         , "-- | The network hash (docs/formats.md, section 2; the hash line of a golden file)."
+         , "netHash :: Integer"
+         , "netHash = 0x" ++ showHex hash ""
+         , ""
+         , "-- | Fractional bits f of the Q format."
+         , "fracBits :: Int"
+         , "fracBits = " ++ show (oFrac o)
+         , ""
+         , "-- | Input beats per vector (of the input beat width) and output beats per vector."
+         , "type InBeats = " ++ show inBeats
+         , "type OutBeats = " ++ show (fNf lastF)
+         , ""
+         , "-- | Input order. 0: input i of the network (ONNX order) is stream value i. Otherwise"
+         , "-- the input is an image of " ++ show inWidth ++ " channels and InPlane pixels per channel: ONNX"
+         , "-- input i (channel i div InPlane, pixel i mod InPlane) is value (i mod InPlane) * "
+             ++ show inWidth ++ " + i div InPlane"
+         , "-- of the stream, which carries one pixel (all channels) per beat. Blocks.Avalon writes"
+         , "-- the inputs there, so the bus keeps ONNX's order."
+         , "type InPlane = " ++ show inPlane
+         , ""
+         , "-- | " ++ (if cnn then "Dense layers and convolutions" else "Dense layers") ++ ", and the multipliers of the widest one (pe * simd)."
+         , "layerCount, maxMacs :: Int"
+         , "layerCount = " ++ show (length layers)
+         , "maxMacs = " ++ show (maximum [fPe fd * fS fd | fd <- folds])
+         , ""
+         , "-- | Expected cycles between vectors, and from a vector's first input beat to its last"
+         , if cnn
+             then "-- output beat, without stalls (measured by fixfold generate in simulation)."
+             else "-- output beat, without stalls (Gen.Clash.cyclesPerVector, Gen.Clash.latency)."
+         , "throughputCycles, latencyCycles :: Int"
+         , "throughputCycles = " ++ show (netThroughput o sts)
+         , "latencyCycles = " ++ show lat
+         , ""
+         , "topEntity"
+         , "  :: Clock Dom100 -> Reset Dom100 -> Enable Dom100"
+         , "  -> Signal Dom100 (Maybe (" ++ inT ++ ")) -- ^ input stream"
+         , "  -> Signal Dom100 Bool -- ^ ready from downstream"
+         , "  -> (Signal Dom100 (Maybe (" ++ outT ++ ")), Signal Dom100 Bool)"
+         , "topEntity = exposeClockResetEnable (curry net)"
+         , "{-# NOINLINE topEntity #-}"
+         , "{-# ANN topEntity"
+         , "  (Synthesize"
+         , "    { t_name = " ++ show (snake (oModule o))
+         , "    , t_inputs = [PortName \"clk\", PortName \"rst\", PortName \"en\", PortName \"in_data\", PortName \"out_ready\"]"
+         , "    , t_output = PortProduct \"\" [PortName \"out_data\", PortName \"in_ready\"]"
+         , "    }) #-}"
+         ]
+
+    -- the stages with the index of their dense layer / convolution (ROM file names)
+    numbered = go 0 sts
+      where
+        go _ [] = []
+        go k (st@SPool {} : rest) = (k, st) : go k rest
+        go k (st : rest) = (k, st) : go (k + 1) rest
+
+    headerLines = concat
+      [ case st of
+          SDense l fd ->
+            [ "-- " ++ layerName k ++ ": dense " ++ show (qIn l) ++ " -> " ++ show (qOut l) ++ ", " ++ actName (qAct l)
+                ++ ", pe " ++ show (fPe fd) ++ ", simd " ++ show (fS fd) ++ ", " ++ show (fPe fd * fS fd) ++ " MACs, "
+                ++ show (cyclesPerVector fd) ++ " cycles per vector" ]
+          SConv kk p h w c (ho, wo) l fd ->
+            [ "-- " ++ layerName k ++ ": conv " ++ show kk ++ "x" ++ show kk ++ padText p ++ ", " ++ show c ++ "x" ++ show h ++ "x" ++ show w
+                ++ " -> " ++ show (qOut l) ++ "x" ++ show ho ++ "x" ++ show wo ++ ", " ++ actName (qAct l) ++ ", pe " ++ show (fPe fd) ++ ", simd "
+                ++ show (fS fd) ++ ", " ++ show (fPe fd * fS fd) ++ " MACs, " ++ show (cyclesPerVector fd) ++ " cycles per pixel" ]
+          SPool kk h w c -> ["-- maxpool " ++ show kk ++ "x" ++ show kk ++ " on " ++ show c ++ "x" ++ show h ++ "x" ++ show w]
+      | (k, st) <- numbered ]
+
+    stageLines = concat [stage (j == (0 :: Int)) k st | (j, (k, st)) <- zip [0 ..] numbered]
+
+    stage :: Bool -> Int -> Stage -> [String]
+    stage first k st = case st of
+      SDense l fd -> denseLines (if first then "  " else "  |> ") k l fd
+      SConv kk p h w c (ho, wo) l fd ->
+        [ "  " ++ (if first then "" else "|> ") ++ "pad @" ++ show p ++ " @" ++ show h ++ " @" ++ show w ++ " @" ++ show c | p > 0 ]
+          ++
+        [ "  " ++ (if first && p == 0 then "" else "|> ")
+            ++ (if cropped st then "slidingWindowCrop @" else "slidingWindow @") ++ show kk ++ " @" ++ show (h + 2 * p) ++ " @" ++ show (w + 2 * p) ++ " @" ++ show c
+            ++ (if cropped st then " @" ++ show ho ++ " @" ++ show wo else "") ]
+          ++ denseLines "  |> " k l fd
+          ++ ["  |> collect @" ++ show (fNf fd) ++ " @" ++ show (fPe fd) | fNf fd > 1]
+      SPool kk h w c ->
+        ["  " ++ (if first then "" else "|> ") ++ "maxPool @" ++ show kk ++ " @" ++ show h ++ " @" ++ show w ++ " @" ++ show c]
+
+    denseLines :: String -> Int -> QLayer -> Fold -> [String]
+    denseLines pre k l (Fold ni pin nf pe s) =
+      [ pre ++ "dense @" ++ show (oFrac o) ++ " @" ++ show ni ++ " @" ++ show (pin `div` s)
+          ++ " @" ++ show s ++ " @" ++ show nf ++ " @" ++ show pe
+      , "      (blobRom $(loadRom " ++ show (pe * s) ++ " " ++ show (romName k "weights") ++ "))"
+      , "      (blobRom $(loadRom " ++ show pe ++ " " ++ show (romName k "biases") ++ "))"
+      ]
+      ++ case qAct l of
+        Linear -> []
+        ReLU -> ["  |> actS relu"]
+        LeakyReLU sh -> ["  |> actS (leakyRelu @" ++ show sh ++ ")"]
+        a -> ["  |> actS (lutAct @" ++ show (oFrac o) ++ " " ++ tableName a ++ ")"]
+
+    -- ROM layouts of Blocks.Dense: weights g * nIn/s + c -> W[g*pe + k][c*s + j] (k-major),
+    -- biases g -> b[g*pe + k]
+    weightRom l (Fold _ _ nf pe s) =
+      romFile (pe * s)
+        [ [qW l U.! ((g * pe + k) * qIn l + c * s + j) | k <- [0 .. pe - 1], j <- [0 .. s - 1]]
+        | g <- [0 .. nf - 1], c <- [0 .. qIn l `div` s - 1] ]
+    biasRom l (Fold _ _ nf pe _) =
+      romFile pe [[qB l U.! (g * pe + k) | k <- [0 .. pe - 1]] | g <- [0 .. nf - 1]]
+
+    -- One line per word. A one-word ROM gets a second, unused line of zeros: Clash
+    -- writes a one-word romBlob as VHDL Quartus rejects (see Blocks.Rom.blobRom).
+    romFile pe rows = unlines (map (unwords . map show) (rows ++ [replicate pe 0 | length rows == 1]))
+
+    snake = concatMap (\c -> if c `elem` ['A' .. 'Z'] then ['_', toEnum (fromEnum c + 32)] else [c]) . lowerFirst
+    lowerFirst (c : cs) | c `elem` ['A' .. 'Z'] = toEnum (fromEnum c + 32) : cs
+    lowerFirst cs = cs
