@@ -189,6 +189,25 @@ per inference, 10,000 of 10,000 MNIST test images bit-exact against the C refere
 Generated C on a PC (gcc `-O2`): the MLP in about 6.5 µs, the MNIST CNN in about 47 µs per
 inference.
 
+**Choosing the Q format.** One format holds weights, biases, inputs and every layer's output, so
+choose `f` by the range of the values before each activation, not by the weights: a value
+saturates when it leaves ±2^(15-f). The MNIST weights stay below 1.7, but the logits reach
+-31…35 (MLP) and -30…41 (CNN). `scripts/quant_compare.py` measures this on labelled data, with
+accuracies from fixfold's reference model. Accuracy on the 10,000 MNIST test images (float:
+97.57 % MLP, 98.81 % CNN):
+
+| Format | Range | MLP | CNN |
+|---|---|---|---|
+| Q8.8 | ±128 | 97.58 % | 98.80 % |
+| Q7.9 | ±64 | 97.57 % | 98.82 % |
+| Q6.10 | ±32 | 97.57 % | 98.81 % |
+| Q5.11 | ±16 | 97.45 % | 98.60 % |
+| Q4.12 | ±8 | 86.62 % | 79.12 % |
+
+At Q4.12 a fifth to a third of the logits saturate, and the outputs tie at the maximum for 25 %
+(MLP) and 40 % (CNN) of the images. Q7.9 and Q6.10 lower the error per layer 3 to 5 times against
+Q8.8 without saturating, but Q8.8 already agrees with the float argmax on 99.95 % of the images.
+
 ## Limits and next steps
 
 - Graphs must be chains: no branches, no residual Add, no concatenation.
