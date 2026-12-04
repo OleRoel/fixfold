@@ -40,6 +40,9 @@ TOP_ENT   = $(if $(filter nncore,$(TOP)),nn_core,net)
 GOLDEN_VECTORS ?=
 
 RUN   = cabal run -v0 fixfold --
+# fixfold's own sources: files that fixfold writes (golden files) depend on them, so they are made
+# anew when the reference model changes
+FIXFOLD_SRC = fixfold.cabal $(wildcard app/*.hs src/*/*.hs)
 CLASH = cd clash && cabal exec -v0 -- "$$(cabal list-bin -v0 exe:clash)"
 
 # GHC with the extensions of clash/fixfold-blocks.cabal (for programs that
@@ -102,7 +105,7 @@ check-model: build $(ONNX) $(VARIANTS_DIR)/.done ## Importer + quantization (Gen
 	  if $(RUN) check $$m $(GOLDEN) >/dev/null 2>&1; then echo "accepted, but must be rejected"; exit 1; else echo rejected; fi; done
 
 # The CNN's golden file: the reference model (fixfold golden) on the MLP golden file's inputs
-$(CNN_GOLDEN): $(CNN_ONNX) $(MLP_GOLDEN) | build
+$(CNN_GOLDEN): $(CNN_ONNX) $(MLP_GOLDEN) $(FIXFOLD_SRC) | build
 	mkdir -p $(dir $@)
 	$(RUN) golden $(CNN_ONNX) $(MLP_GOLDEN) --out $@
 
@@ -141,7 +144,7 @@ TM_RANDOM = c1 c2 c1_same l18 l32 leaky3 sigmoid tanh
 $(addprefix $(TM_DIR)/,$(addsuffix .onnx,$(TM_RANDOM))) &: scripts/test_models.py
 	$(PY) scripts/test_models.py models $(TM_DIR)
 
-$(TM_DIR)/golden_%.txt: $(TM_DIR)/%.onnx | build
+$(TM_DIR)/golden_%.txt: $(TM_DIR)/%.onnx $(FIXFOLD_SRC) | build
 	$(RUN) golden $< $(TM_DIR)/inputs_$*.txt --out $@ 2>/dev/null
 
 # model:golden for ref-check
