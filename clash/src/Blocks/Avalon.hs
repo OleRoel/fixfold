@@ -21,12 +21,13 @@
 -- >  0x000C NET_HASH   RO
 -- >  0x0010 N_INPUTS   RO
 -- >  0x0014 N_OUTPUTS  RO
--- >  0x0018 FORMAT     RO  [7:0] frac, [15:8] 16, [23:16] layers, [31:24] lanes
+-- >  0x0018 FORMAT     RO  [7:0] frac, [15:8] value bits, [23:16] layers, [31:24] lanes
 -- >  0x001C CYCLES     RO  busy cycles of the last completed inference
 -- >  0x0020 ARGMAX0    RO  first maximal output of buffer 0
 -- >  0x0024 ARGMAX1    RO  same for buffer 1
 -- >  0x0028 DONE_COUNT RO  completed inferences (wraps)
 -- >  0x1000 + 4*i      RW  INPUT[i] of the FILL buffer (sign-extended; reads only while idle)
+-- >                         (inputs of bi < 16 bits: bits 15..0 saturated to bi bits)
 -- >  0x2000 + 4*o      RO  OUTPUT[o] of buffer 0
 -- >  0x2800 + 4*o      RO  OUTPUT[o] of buffer 1
 -- >  0x3000 + 4*k      WO  INPUT[2k] = bits 15..0, INPUT[2k+1] = bits 31..16
@@ -77,6 +78,7 @@ import Blocks.Stream (Block)
 data Header = Header
   { hHash   :: BitVector 32
   , hFrac   :: Unsigned 8
+  , hBits   :: Unsigned 8 -- ^ value width B (16, or less with --bits)
   , hLayers :: Unsigned 8
   , hLanes  :: Unsigned 8 -- ^ informational (nncore info): MACs of the widest layer, at most 255
   }
@@ -99,15 +101,15 @@ type Rows ni = Div (ni + 1) 2
 data RdSel pin = FromIn (Index (2 * pin)) | FromReg
   deriving (Generic, NFDataX)
 
-data St ni pin nf pe = St
+data St ni pin nf pe bi = St
   { sFill   :: Bool                        -- ^ input buffer the bus writes
   , sBuf    :: Bool                        -- ^ buffer of the current / last run
   , sBusy   :: Bool
   , sDone   :: Bool
   , sFetch  :: Index (ni + 1)              -- ^ next input beat to read (ni: all read)
   , sFlight :: Maybe Bool                  -- ^ read issued last cycle: its half of the banks
-  , sQ0     :: Maybe (Vec pin Value)       -- ^ queue head: the beat on the network's input
-  , sQ1     :: Maybe (Vec pin Value)
+  , sQ0     :: Maybe (Vec pin (Signed bi)) -- ^ queue head: the beat on the network's input
+  , sQ1     :: Maybe (Vec pin (Signed bi))
   , sOutIx  :: Index nf                    -- ^ next output beat
   , sOut    :: Vec 2 (Vec nf (Vec pe Value)) -- ^ output buffers
   , sBeatMax :: Maybe (Value, Unsigned 16, Bool)
@@ -124,16 +126,16 @@ data St ni pin nf pe = St
   }
   deriving (Generic, NFDataX)
 
--- | The wrapper: a header, the network (input beats of pin values, ni per
--- vector; output beats of pe values, nf per vector), then the Avalon-MM
--- slave ports: address (words), read, write, writedata -> readdata.
+-- | The wrapper: a header, the network (input beats of pin values of bi bits,
+-- ni per vector; output beats of pe 16-bit values, nf per vector), then the
+-- Avalon-MM slave ports: address (words), read, write, writedata -> readdata.
 nnCoreAvalon
-  :: forall ni pin nf pe plane dom.
+  :: forall ni pin nf pe plane bi dom.
      ( HiddenClockResetEnable dom
-     , KnownNat ni, KnownNat pin, KnownNat nf, KnownNat pe, KnownNat plane
-     , 1 <= ni, 1 <= pin, 1 <= nf, 1 <= pe )
+     , KnownNat ni, KnownNat pin, KnownNat nf, KnownNat pe, KnownNat plane, KnownNat bi
+     , 1 <= ni, 1 <= pin, 1 <= nf, 1 <= pe, 1 <= bi, bi <= 16 )
   => Header
-  -> Block dom (Vec pin Value) (Vec pe Value)
+  -> Block dom (Vec pin (Signed bi)) (Vec pe Value)
   -> Signal dom (BitVector 12) -> Signal dom Bit -> Signal dom Bit -> Signal dom (BitVector 32)
   -> Signal dom (BitVector 32)
 nnCoreAvalon hdr net addr _rd wr wdata = readdata
@@ -143,14 +145,14 @@ nnCoreAvalon hdr net addr _rd wr wdata = readdata
     (netOut, netReady) = net (netIn, pure True)
 
     -- one block RAM per bank: 2 buffers x Rows ni rows, common read address
-    ramRd :: Vec (2 * pin) (Signal dom Value)
+    ramRd :: Vec (2 * pin) (Signal dom (Signed bi))
     ramRd = map (blockRam (replicate (SNat @(2 * Rows ni)) 0) rdAddr) (unbundle bankWr)
 
     nIn = natToNum @(ni * pin) :: Unsigned 16
     nOut = natToNum @(nf * pe) :: Unsigned 16
     nBanks = natToNum @(2 * pin) :: Unsigned 16
 
-    s0 :: St ni pin nf pe
+    s0 :: St ni pin nf pe bi
     s0 = St False False False False maxBound Nothing Nothing Nothing 0 (repeat (repeat (repeat 0)))
             Nothing minBound 0 (repeat 0) 0 0 0 False FromReg 0
 
@@ -174,8 +176,8 @@ nnCoreAvalon hdr net addr _rd wr wdata = readdata
         loI = shiftL idx 1
         inPacked = region == 3 && loI < nIn
         hiValid = loI + 1 < nIn
-        loHalf = unpack (slice d15 d0 wd) :: Value
-        hiHalf = unpack (slice d31 d16 wd) :: Value
+        loHalf = narrow (unpack (slice d15 d0 wd) :: Value)
+        hiHalf = narrow (unpack (slice d31 d16 wd) :: Value)
         start = w && region == 0 && idx == 1 && testBit wd 0 && not (sBusy s)
 
         -- ---- Input bank writes (FILL buffer, any time) ---------------------
@@ -240,7 +242,7 @@ nnCoreAvalon hdr net addr _rd wr wdata = readdata
           (0, 3) -> hHash hdr
           (0, 4) -> zeroExtend (pack nIn)
           (0, 5) -> zeroExtend (pack nOut)
-          (0, 6) -> pack (hLanes hdr) ++# pack (hLayers hdr) ++# (16 :: BitVector 8) ++# pack (hFrac hdr)
+          (0, 6) -> pack (hLanes hdr) ++# pack (hLayers hdr) ++# pack (hBits hdr) ++# pack (hFrac hdr)
           (0, 7) -> pack (sLastCy s)
           (0, 8) -> zeroExtend (pack (sArg s !! (0 :: Int)))
           (0, 9) -> zeroExtend (pack (sArg s !! (1 :: Int)))
@@ -277,6 +279,13 @@ nnCoreAvalon hdr net addr _rd wr wdata = readdata
           | lastBeat = base' { sOutEnd = True }
           | otherwise = base'
 
+    -- an input written over the bus, saturated to bi bits (16: unchanged)
+    narrow :: Value -> Signed bi
+    narrow v
+      | v > resize (maxBound :: Signed bi) = maxBound
+      | v < resize (minBound :: Signed bi) = minBound
+      | otherwise = resize v
+
     -- the pin values of a beat from half h of the banks
-    selectHalf :: Bool -> Vec (2 * pin) Value -> Vec pin Value
+    selectHalf :: Bool -> Vec (2 * pin) (Signed bi) -> Vec pin (Signed bi)
     selectHalf h v = let (lo, hi) = splitAt (SNat @pin) v in if h then hi else lo

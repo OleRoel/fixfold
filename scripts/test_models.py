@@ -6,7 +6,8 @@ Run in this repository's Python environment (pyproject.toml: torch, onnx, onnxru
 
   uv run python scripts/test_models.py models OUTDIR
       random-weight models and their input vectors: c1, c2, c1_same, l18, l32 (colour input,
-      Conv padding), leaky3, sigmoid, tanh (784-64-10 MLPs); OUTDIR/NAME.onnx and
+      Conv padding), leaky3, sigmoid, tanh (784-64-10 MLPs), sigout (a sigmoid on the outputs);
+      OUTDIR/NAME.onnx and
       OUTDIR/inputs_NAME.txt
   uv run python scripts/test_models.py variants MLP.onnx GOLDEN OUTDIR
       the 784-64-10 MLP rebuilt as other ONNX graphs: ok_*.onnx must import to the same network
@@ -58,10 +59,15 @@ def models():
         # 784-64-10 with one hidden activation (LeakyReLU slope 2^-3, Sigmoid / Tanh by table)
         return lambda: (nn.Sequential(nn.Linear(784, 64), act, nn.Linear(64, 10)), (784,))
 
+    def sigout():
+        # a table activation on the output layer (with --bits B < 16 its input is 16 bit)
+        return nn.Sequential(nn.Linear(784, 64), nn.ReLU(), nn.Linear(64, 10), nn.Sigmoid()), (784,)
+
     # in this order: every model's random weights (and hash) stay as before the later ones
-    # were added (c1, c2 first, then l18, l32, then the MLPs)
+    # were added (c1, c2 first, then l18, l32, then the MLPs, then sigout)
     return {"c1": c1, "c2": c2, "l18": colour_cnn(18), "l32": colour_cnn(32),
-            "leaky3": mlp(nn.LeakyReLU(0.125)), "sigmoid": mlp(nn.Sigmoid()), "tanh": mlp(nn.Tanh())}
+            "leaky3": mlp(nn.LeakyReLU(0.125)), "sigmoid": mlp(nn.Sigmoid()), "tanh": mlp(nn.Tanh()),
+            "sigout": sigout}
 
 def export(out):
     import torch

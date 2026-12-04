@@ -52,7 +52,7 @@ CLASH_EXTS = BinaryLiterals ConstraintKinds DataKinds DeriveAnyClass DeriveGener
              TemplateHaskell TupleSections TypeApplications TypeFamilies TypeOperators
 GHC_CLASH = cd clash && cabal exec -v0 -- ghc -O1 -Wall $(addprefix -X,$(CLASH_EXTS))
 
-.PHONY: help build test example-vhdl generate gen-vhdl measure measure-avalon golden golden-avalon colour-test c-test c-install-test check-core check-model ref-check ref-check-bits inspect inspect-all clean
+.PHONY: help build test example-vhdl generate gen-vhdl measure measure-avalon golden golden-avalon colour-test c-test c-install-test check-core check-model ref-check ref-check-bits bits-test inspect inspect-all clean
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | sort | awk 'BEGIN {FS = ":.*?## "}; {printf "\033[36m%-30s\033[0m %s\n", $$1, $$2}'
@@ -136,10 +136,11 @@ golden-avalon: generate $(GOLDEN) ## Bus-level golden test of the generated NNCo
 
 # ---- Test models with random weights (scripts/test_models.py) ----
 # c1 3x16x16 pad 1, c2 3x15x15 5x5 pad 2 with crop, c1_same = c1 with auto_pad SAME_UPPER,
-# l18 / l32 (a small colour CNN on 18x18 / 32x32), leaky3 / sigmoid / tanh (784-64-10 MLPs). Golden files:
+# l18 / l32 (a small colour CNN on 18x18 / 32x32), leaky3 / sigmoid / tanh (784-64-10 MLPs), sigout (a
+# sigmoid on the outputs). Golden files:
 # fixfold's reference model on the script's input vectors; ref-check compares every golden
 # file with the script's independent numpy integer model.
-TM_RANDOM = c1 c2 c1_same l18 l32 leaky3 sigmoid tanh
+TM_RANDOM = c1 c2 c1_same l18 l32 leaky3 sigmoid tanh sigout
 
 $(addprefix $(TM_DIR)/,$(addsuffix .onnx,$(TM_RANDOM))) &: scripts/test_models.py
 	$(PY) scripts/test_models.py models $(TM_DIR)
@@ -169,6 +170,27 @@ ref-check-bits: build $(addprefix $(TM_DIR)/golden_,$(addsuffix .txt,$(TM_RANDOM
 	    $(PY) scripts/test_models.py check $$m build/bits/golden_$${n}_$$b-$$f.txt || exit 1; \
 	  done; done
 	@echo "ref-check-bits: PASS"
+
+# The generated hardware with values narrower than 16 bits (generate --bits): make golden and
+# golden-avalon per run model:BITS-FRAC:simd ("-" = default folds), against the golden files of
+# ref-check-bits. sigout: a table activation on the 16-bit outputs.
+BITS_RUNS = mnist_mlp:8-4:- mnist_cnn:8-4:9,8,1 c2:8-4:25,6,1 sigout:8-4:- l18:8-3:-
+
+bits-test: ref-check-bits ## The generated hardware in narrower formats (BITS_RUNS): make golden and golden-avalon
+	@for r in $(BITS_RUNS); do \
+	  m=$${r%%:*}; rest=$${r#*:}; q=$${rest%%:*}; s=$${rest#*:}; b=$${q%%-*}; f=$${q#*-}; \
+	  onnx=$$(case $$m in mnist_*) echo $(MODELS_DIR)/$$m.onnx;; *) echo $(TM_DIR)/$$m.onnx;; esac); \
+	  a="--bits $$b --frac $$f$$([ "$$s" = - ] || echo " --simd $$s")"; \
+	  echo "== $$m, $$a"; \
+	  for t in golden golden-avalon; do \
+	    log=build/bits/log-$$m-$$q-$$t.txt; \
+	    if $(MAKE) -s --no-print-directory $$t ONNX=$$onnx GOLDEN=build/bits/golden_$${m}_$$q.txt \
+	         GEN_DIR=build/gen-bits GEN_ARGS="$$a" > $$log 2>&1; \
+	    then grep -E '^(no stalls|random stalls|cycle counts|plain|bus gaps|START while)' $$log | sed 's/^/  /'; \
+	    else tail -20 $$log; echo "FAIL ($$log)"; exit 1; fi; \
+	  done; \
+	done
+	@echo "bits-test: PASS"
 
 # ---- Colour input and Conv padding (docs/design.md, "Convolutions") ----
 # Each run is model:simd ("-" = default folds).

@@ -211,7 +211,7 @@ At Q4.12 a fifth to a third of the logits saturate, and the outputs tie at the m
 (MLP) and 40 % (CNN) of the images. Q7.9 and Q6.10 lower the error per layer 3 to 5 times against
 Q8.8 without saturating, but Q8.8 already agrees with the float argmax on 99.95 % of the images.
 
-**Narrower values** (`--bits B`, so far in `fixfold check`, `golden` and `c`, not in `generate`). Q4.12's trouble
+**Narrower values** (`--bits B`, in `fixfold check`, `golden`, `c` and `generate`). Q4.12's trouble
 is the range of the logits, not that of the hidden values, so with B < 16 the last layer
 saturates to 16 bits (docs/formats.md, section 1). Then 8 bits are enough for MNIST (reference
 model on the 10,000 test images; inputs rounded to the format):
@@ -231,8 +231,8 @@ layer to 8 bits as well would give 85.5 % (MLP) and 79.3 % (CNN): the logits tie
 - Conv: square kernel, stride 1, same padding on all sides, no groups or dilation. MaxPool:
   kernel = stride, no padding.
 - One Q format for the whole network; post-training quantization only. Values narrower than
-  16 bits (`--bits`) in the reference model, golden files, `check` and the C target, not yet in
-  the generated hardware. The C target stores them in `int16_t` all the same.
+  16 bits (`--bits`) everywhere; the C target stores them in `int16_t` all the same, and
+  network.qnet (`--qnet`, SiliconBrain's host tools) holds 16-bit networks only.
 - The Avalon wrapper takes at most 1024 inputs (a wider register map would be an interface
   change); the C target has no such limit.
 - Window shift registers, not line buffers: fine for small images, not for whole camera frames.

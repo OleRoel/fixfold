@@ -38,6 +38,7 @@ import qualified Net
 
 data Golden = Golden
   { gFrac :: Int
+  , gBits :: Int
   , gHash :: Integer
   , gVecs :: [([Int], [Int], Int)] -- ^ (inputs, outputs, argmax)
   }
@@ -49,13 +50,14 @@ parseGolden txt = do
         v : _ -> Right v
         [] -> Left ("no '" ++ k ++ "' line")
   f <- read <$> field "frac"
+  let b = either (const 16) read (field "bits")
   h <- field "hash" >>= \v -> case readHex (drop 2 v) of
     [(x, "")] -> Right x
     _ -> Left ("bad hash " ++ v)
   let ins = [map read vs | ("in" : vs) <- ls]
       outs = [(map read (takeWhile (/= "argmax") vs), read (last vs)) | ("out" : vs) <- ls]
   when (length ins /= length outs) $ Left "unequal numbers of 'in' and 'out' lines"
-  Right (Golden f h [(i, o, a) | (i, (o, a)) <- zip ins outs])
+  Right (Golden f b h [(i, o, a) | (i, (o, a)) <- zip ins outs])
 
 -- | Pseudo-random Bools with probability p of True (LCG, deterministic).
 bools :: Int -> Double -> [Bool]
@@ -70,8 +72,8 @@ chunks n xs = take n xs : chunks n (drop n xs)
 -- | Run the network on the vectors: the output values per vector, and the
 -- cycle of the last output beat of every vector.
 simulate
-  :: forall pin pe. (KnownNat pin, KnownNat pe)
-  => (C.HiddenClockResetEnable Dom100 => Block Dom100 (Vec pin Value) (Vec pe Value))
+  :: forall bi pin pe. (KnownNat bi, KnownNat pin, KnownNat pe)
+  => (C.HiddenClockResetEnable Dom100 => Block Dom100 (Vec pin (C.Signed bi)) (Vec pe Value))
   -> Int -> [Bool] -> [Bool] -> [[Int]] -> ([[Int]], [Int])
 simulate blk nOut idle ready xs = (outputs, lastBeats)
   where
@@ -95,9 +97,9 @@ main = do
     [p, n] -> pure (p, Just (read n))
     _ -> putStrLn "usage: golden-test GOLDEN.txt [VECTORS]" >> exitFailure
   g <- either (\e -> putStrLn (path ++ ": " ++ e) >> exitFailure) pure . parseGolden =<< readFile path
-  unless (gHash g == Net.netHash && gFrac g == Net.fracBits) $ do
-    printf "%s: network 0x%s, Q.%d; the generated Net.hs is 0x%s, Q.%d (regenerate from the matching model)\n"
-      path (showHex (gHash g) "") (gFrac g) (showHex Net.netHash "") Net.fracBits
+  unless (gHash g == Net.netHash && gFrac g == Net.fracBits && gBits g == Net.valueBits) $ do
+    printf "%s: network 0x%s, Q%d.%d; the generated Net.hs is 0x%s, Q%d.%d (regenerate from the matching model)\n"
+      path (showHex (gHash g) "") (gBits g - gFrac g) (gFrac g) (showHex Net.netHash "") (Net.valueBits - Net.fracBits) Net.fracBits
     exitFailure
   let vecs = maybe id take limit (gVecs g)
       xs = [streamOrder i | (i, _, _) <- vecs]

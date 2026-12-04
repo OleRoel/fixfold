@@ -49,9 +49,9 @@ usage =
     , "       fixfold generate MODEL.onnx [--out DIR] [--frac F] [--in-beat N] [--pe P1,P2,..] [--simd S1,S2,..] [--name MODULE] [--top net|nncore] [--golden FILE] [--qnet]"
     , "       fixfold c MODEL.onnx [--out DIR] [--frac F] [--bits B] [--name NAME]"
     , ""
-    , "check, golden, c: --frac 8, --bits 16: values of B bits with F fractional bits, Q(B-F).F; the"
+    , "check, golden, c, generate: --frac 8, --bits 16: values of B bits with F fractional bits, Q(B-F).F; the"
     , "          last layer with multipliers saturates to 16 bits (docs/formats.md, section 1)."
-    , "          generate: 16 bits only for now"
+    , "          generate takes them too (not with --qnet)"
     , ""
     , "generate: --out build/gen, --frac 8 (Q8.8), --in-beat 1 (input values per beat; a network that"
     , "          starts with an image: its channels, one pixel per beat),"
@@ -78,7 +78,7 @@ main = do
     "check" : path : gold : opts -> either die' (check path gold . fst) (goldArgs opts (q16 8, Nothing))
     "golden" : path : inputs : opts -> either die' (golden path inputs) (goldArgs opts (q16 8, Nothing))
     "c" : path : opts -> either die' (genC path) (cArgs opts ("build/c", q16 8, "net"))
-    "generate" : path : opts -> either die' (generate path) (genArgs opts (GenArgs "build/gen" (Opts 8 Nothing Nothing Nothing "Net" TopNet path Nothing Nothing) Nothing False))
+    "generate" : path : opts -> either die' (generate path) (genArgs opts (GenArgs "build/gen" (Opts 8 Nothing Nothing Nothing "Net" TopNet path Nothing Nothing 16) Nothing False))
     _ -> die' usage
   where
     die' msg = hPutStrLn stderr msg >> exitFailure
@@ -91,7 +91,7 @@ genArgs args ga@(GenArgs out o gold qn) = case args of
   [] -> Right ga
   "--out" : d : rest -> genArgs rest (GenArgs d o gold qn)
   "--frac" : v : rest -> num v >>= \f -> next rest o {oFrac = f}
-  "--bits" : _ -> Left "--bits: generate makes 16-bit designs only for now (check, golden and c take --bits)"
+  "--bits" : v : rest -> num v >>= \b -> next rest o {oBits = b}
   "--in-beat" : v : rest -> num v >>= \n -> next rest o {oInBeat = Just n}
   "--pe" : v : rest -> mapM num (splitOn ',' v) >>= \ps -> next rest o {oPe = Just ps}
   "--simd" : v : rest -> mapM num (splitOn ',' v) >>= \ss -> next rest o {oSimd = Just ss}
@@ -119,7 +119,9 @@ generate path (GenArgs out o0 gold qnet) = do
   goldTxt <- traverse readFile gold
   let result = do
         (ops, notes) <- toNet (mGraph m)
-        let q = quantizeNet (q16 (oFrac o0)) ops
+        maybe (Right ()) Left (fmtProblem (optsFmt o0))
+        when (qnet && oBits o0 /= 16) $ Left "--qnet: network.qnet holds 16-bit networks only (SiliconBrain's host tools)"
+        let q = quantizeNet (optsFmt o0) ops
         sts <- plan o0 q
         when (goldTxt /= Nothing && oTop o0 /= TopNNCore) $ Left "--golden needs --top nncore"
         let nIn = case q of op : _ -> qOpIn op; [] -> 0
@@ -137,7 +139,7 @@ generate path (GenArgs out o0 gold qnet) = do
           writeFile (out </> "network.qnet") (renderQnet (oFrac o) (maximum (1 : [fPe fd * fS fd | fd <- macFolds sts])) q)
         case goldTxt of
           Nothing -> pure Nothing
-          Just t -> case goldenCopy (oFrac o) q sts (coreCycles o sts) t of
+          Just t -> case goldenCopy (optsFmt o) q sts (coreCycles o sts) t of
             Left e -> hPutStrLn stderr (maybe "" id gold ++ ": " ++ e) >> exitFailure
             Right g -> writeFile (out </> "golden.txt") g >> pure (Just ())
   goldOut0 <- write o0
@@ -166,7 +168,7 @@ generate path (GenArgs out o0 gold qnet) = do
       else pure (o0, goldOut0)
   mapM_ (putStrLn . ("note: " ++)) notes
   forM_ (numberStages sts) $ \(k, st) -> putStrLn (describeStage k st)
-  putStrLn ("Q" ++ show (16 - oFrac o) ++ "." ++ show (oFrac o) ++ ", network hash 0x" ++ showHex (netHashOps (q16 (oFrac o)) q) ""
+  putStrLn (fmtName (optsFmt o) ++ ", network hash 0x" ++ showHex (netHashOps (optsFmt o) q) ""
             ++ ", throughput 1 vector / " ++ show (netThroughput o sts) ++ " cycles"
             ++ ", latency " ++ show (netLatency o sts) ++ " cycles" ++ (if isCnn sts then " (measured)" else ""))
   putStrLn ("wrote " ++ (out </> (oModule o ++ ".hs")) ++ (if oTop o == TopNNCore then ", " ++ (out </> "NNCore.hs") else "")
