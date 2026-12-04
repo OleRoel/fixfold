@@ -100,6 +100,27 @@ python3 examples/pi_webcam/phone_bench.py --mnist mnist_test.csv --n 100 --camer
 - **Phone settings:** turn off auto-lock and automatic brightness, and set the brightness high.
   Over plain HTTP the browser does not keep the screen on.
 
+## First test runs (2026-12-04)
+
+A laptop's webcam, a phone held in the hand in front of it, 100 random MNIST test digits each
+shifted and scaled at random, 5 frames per digit. These are test runs of the bench, not
+measurements: the phone was held in the hand and swayed a lot.
+
+| Run | Setup | Right (majority of 5 frames) |
+|---|---|---|
+| 1 | no zoom (region 480×480); the phone dimmed itself | 20/100 |
+| 2 | `--zoom 2` (region 192×192) | 78/100: digits 1–25 7/25, then **71/75** |
+
+- **Run 1:** the room around the phone was in the region. The answers came in long runs,
+  independent of the digit shown.
+- **Run 2:**
+  - It settled after about 25 digits; before that, most frames were "unsure".
+  - The 4 later errors were all zeros.
+  - The same 100 digits with the same shifts and scales, drawn digitally into the region and run
+    through `frame.c` and the network: 100/100. The errors are the camera's.
+  - With the previous digit instead of the current one, the answers agree 8 times in 99, so the
+    errors are not a delay.
+
 ## How it works
 
 `pi_webcam.c` reads the camera with V4L2, in YUYV (YUV 4:2:2), which almost all USB webcams
