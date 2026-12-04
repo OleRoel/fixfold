@@ -28,6 +28,7 @@ API:
     POST /api/start                 a measuring run (with --camera)
     GET  /api/state                 {"mode", "current", "shown", "run", "last", "camera"}
     GET  /view.png                  the region pi_webcam saw last (with --camera)
+    GET  /qr.png                    the phone's address as a QR code (also printed at the start)
 """
 
 import argparse
@@ -104,6 +105,191 @@ def read_pgm(path):
     return w, h, parts[3][:w * h]
 
 
+# ---- QR code (byte mode, error correction level L, versions 1-4; after Nayuki's QR library) ----
+
+QR_VERSIONS = {1: (19, 7, []), 2: (34, 10, [6, 18]), 3: (55, 15, [6, 22]), 4: (80, 20, [6, 26])}
+
+
+def gf_mul(x, y):
+    z = 0
+    for i in range(7, -1, -1):
+        z = (z << 1) ^ ((z >> 7) * 0x11D)
+        z ^= ((y >> i) & 1) * x
+    return z
+
+
+def rs_ecc(data, degree):
+    div = [0] * (degree - 1) + [1]
+    root = 1
+    for _ in range(degree):
+        for j in range(degree):
+            div[j] = gf_mul(div[j], root)
+            if j + 1 < degree:
+                div[j] ^= div[j + 1]
+        root = gf_mul(root, 2)
+    rem = [0] * degree
+    for b in data:
+        f = b ^ rem.pop(0)
+        rem.append(0)
+        for i, c in enumerate(div):
+            rem[i] ^= gf_mul(c, f)
+    return rem
+
+
+def qr_format_bits(mask):
+    data = 1 << 3 | mask  # level L: 01
+    rem = data
+    for _ in range(10):
+        rem = (rem << 1) ^ ((rem >> 9) * 0x537)
+    return (data << 10 | rem) ^ 0x5412
+
+
+def qr_codewords(text):
+    raw = text.encode()
+    for ver, (ndata, necc, align) in QR_VERSIONS.items():
+        if 4 + 8 + 8 * len(raw) <= 8 * ndata:
+            break
+    else:
+        raise ValueError("text too long for a version 4 QR code")
+    bits = [0, 1, 0, 0] + [(len(raw) >> i) & 1 for i in range(7, -1, -1)]
+    for b in raw:
+        bits += [(b >> i) & 1 for i in range(7, -1, -1)]
+    bits += [0] * min(4, 8 * ndata - len(bits))
+    bits += [0] * (-len(bits) % 8)
+    data = [int("".join(map(str, bits[i:i + 8])), 2) for i in range(0, len(bits), 8)]
+    pad = 0xEC
+    while len(data) < ndata:
+        data.append(pad)
+        pad ^= 0xEC ^ 0x11
+    return ver, data + rs_ecc(data, necc), align
+
+
+def qr_matrix(text):
+    """The QR code of text as rows of booleans (True: dark), without the quiet zone."""
+    ver, words, align = qr_codewords(text)
+    n = 17 + 4 * ver
+    m = [[False] * n for _ in range(n)]
+    fn = [[False] * n for _ in range(n)]
+
+    def put(x, y, dark):
+        m[y][x] = dark
+        fn[y][x] = True
+
+    for i in range(n):
+        put(6, i, i % 2 == 0)
+        put(i, 6, i % 2 == 0)
+    for cx, cy in ((3, 3), (n - 4, 3), (3, n - 4)):
+        for dy in range(-4, 5):
+            for dx in range(-4, 5):
+                if 0 <= cx + dx < n and 0 <= cy + dy < n:
+                    put(cx + dx, cy + dy, max(abs(dx), abs(dy)) not in (2, 4))
+    for ax in align:
+        for ay in align:
+            if (ax, ay) in ((6, 6), (6, align[-1]), (align[-1], 6)):
+                continue
+            for dy in range(-2, 3):
+                for dx in range(-2, 3):
+                    put(ax + dx, ay + dy, max(abs(dx), abs(dy)) != 1)
+
+    def format_(mask):
+        b = qr_format_bits(mask)
+        bit = [(b >> i) & 1 == 1 for i in range(15)]
+        for i in range(6):
+            put(8, i, bit[i])
+        put(8, 7, bit[6])
+        put(8, 8, bit[7])
+        put(7, 8, bit[8])
+        for i in range(9, 15):
+            put(14 - i, 8, bit[i])
+        for i in range(8):
+            put(n - 1 - i, 8, bit[i])
+        for i in range(8, 15):
+            put(8, n - 15 + i, bit[i])
+        put(8, n - 8, True)
+
+    format_(0)
+    i, right = 0, n - 1
+    while right >= 1:
+        if right == 6:
+            right = 5
+        for vert in range(n):
+            for j in range(2):
+                x = right - j
+                y = n - 1 - vert if ((right + 1) & 2) == 0 else vert
+                if not fn[y][x] and i < 8 * len(words):
+                    m[y][x] = (words[i >> 3] >> (7 - (i & 7))) & 1 == 1
+                    i += 1
+        right -= 2
+
+    masks = [lambda x, y: (x + y) % 2 == 0, lambda x, y: y % 2 == 0, lambda x, y: x % 3 == 0,
+             lambda x, y: (x + y) % 3 == 0, lambda x, y: (x // 3 + y // 2) % 2 == 0,
+             lambda x, y: x * y % 2 + x * y % 3 == 0, lambda x, y: (x * y % 2 + x * y % 3) % 2 == 0,
+             lambda x, y: ((x + y) % 2 + x * y % 3) % 2 == 0]
+
+    def apply(k):
+        for y in range(n):
+            for x in range(n):
+                if not fn[y][x] and masks[k](x, y):
+                    m[y][x] = not m[y][x]
+
+    def penalty():
+        p = 0
+        for grid in (m, [list(c) for c in zip(*m)]):
+            for row in grid:
+                run = 1
+                for a, b in zip(row, row[1:]):
+                    run = run + 1 if a == b else 1
+                    p += 3 if run == 5 else 1 if run > 5 else 0
+        p += 3 * sum(m[y][x] == m[y][x + 1] == m[y + 1][x] == m[y + 1][x + 1]
+                      for y in range(n - 1) for x in range(n - 1))
+        dark = sum(map(sum, m))
+        return p + 10 * (abs(20 * dark - 10 * n * n) // (n * n))
+
+    best = None
+    for k in range(8):
+        apply(k)
+        format_(k)
+        pk = penalty()
+        if best is None or pk < best[0]:
+            best = (pk, k)
+        apply(k)  # undo (XOR)
+    apply(best[1])
+    format_(best[1])
+    return m
+
+
+def qr_png(text, scale=8, border=4):
+    m = qr_matrix(text)
+    n = len(m) + 2 * border
+    rows = []
+    for y in range(n):
+        row = bytes(0 if 0 <= y - border < len(m) and 0 <= x - border < len(m) and m[y - border][x - border] else 255
+                    for x in range(n) for _ in range(scale))
+        rows += [row] * scale
+    return png_gray(n * scale, n * scale, b"".join(rows))
+
+
+def qr_text(text, border=2):
+    """For a terminal with a dark background: light modules as blocks, two rows per line."""
+    m = qr_matrix(text)
+    n = len(m) + 2 * border
+    dark = [[0 <= y - border < len(m) and 0 <= x - border < len(m) and m[y - border][x - border]
+             for x in range(n)] for y in range(n)] + [[False] * n]
+    return "\n".join("".join(" ▄▀█"[(not dark[y][x]) * 2 + (not dark[y + 1][x])] for x in range(n))
+                     for y in range(0, n, 2))
+
+
+def lan_address():
+    """This machine's address in the local network (a UDP socket's route; nothing is sent)."""
+    import socket
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sk:
+        try:
+            sk.connect(("192.0.2.1", 9))
+            return sk.getsockname()[0]
+        except OSError:
+            return "localhost"
+
+
 # ---- shared state ----
 
 class Bench:
@@ -117,6 +303,7 @@ class Bench:
         self.view = None         # its region file
         self.run = "idle"        # idle, running N/M, done: ...
         self.running = False
+        self.url = ""
 
     def set_item(self, item):
         with self.cond:
@@ -309,10 +496,12 @@ VIEW = """<!DOCTYPE html>
 <style>body { font: 16px sans-serif; margin: 16px; } img { width: 384px; height: 384px;
 image-rendering: pixelated; border: 1px solid #888; } pre { font-size: 18px; }</style></head><body>
 <p>The camera's region (96x96, what pi_webcam looks at): the phone's square should fill it.</p>
+<p style="float: right; text-align: center">the phone's page:<br><img src="/qr.png" style="width: 232px; height: 232px; border: 0"><br><span id="u"></span></p>
 <img id="v"><pre id="s"></pre><button onclick="fetch('/api/start', {method: 'POST'})">start run</button>
 <button onclick="fetch('/api/next', {method: 'POST'})">next digit</button>
 <button onclick="fetch('/api/align', {method: 'POST'})">align</button>
 <script>
+fetch('/api/state').then(r => r.json()).then(s => document.getElementById('u').textContent = s.url);
 setInterval(async () => {
   document.getElementById('v').src = '/view.png?t=' + Date.now();
   const s = await (await fetch('/api/state')).json();
@@ -354,8 +543,10 @@ def handler(bench, args):
             if u.path == "/api/state":
                 with bench.cond:
                     last = bench.lines[-1][1] if bench.lines else ""
-                    return self.send({"mode": bench.mode, "current": bench.id, "shown": bench.shown,
+                    return self.send({"mode": bench.mode, "current": bench.id, "shown": bench.shown, "url": bench.url,
                                       "run": bench.run, "last": last, "camera": bench.camera is not None})
+            if u.path == "/qr.png":
+                return self.send(qr_png(bench.url), "image/png")
             if u.path == "/view.png":
                 p = read_pgm(bench.view) if bench.view else None
                 if not p:
@@ -435,7 +626,9 @@ def main():
 
     srv = ThreadingHTTPServer(("", args.port), handler(bench, args))
     srv.daemon_threads = True
-    print(f"phone: http://<this machine>:{args.port}/   camera view: http://localhost:{args.port}/view"
+    bench.url = f"http://{lan_address()}:{args.port}/"
+    print(qr_text(bench.url))
+    print(f"phone: {bench.url}   camera view: http://localhost:{args.port}/view"
           f"   ({len(plan)} digits from {args.mnist or args.golden}{', camera ' + args.camera if args.camera else ''})",
           flush=True)
     try:
