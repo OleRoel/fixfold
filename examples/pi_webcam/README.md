@@ -1,0 +1,98 @@
+# pi_webcam: handwritten digits through a USB webcam
+
+A Raspberry Pi, or any Linux PC, reads a digit on paper through a USB webcam and classifies it
+with fixfold's MNIST CNN in 8 bits (Q4.4). It uses the same code as
+[`examples/uno_camera`](../uno_camera) on an Arduino Uno:
+- the same image preparation (`digit.c`);
+- the same generated network (`fixfold c --stream`), so the integers are the same.
+
+On the Uno a digit takes 0.6 s. Here the camera's frame rate sets the pace.
+
+**Status:** tested on synthetic webcam frames, on x86 and on aarch64 (QEMU, Debian bookworm), but
+not yet with a real webcam.
+
+## Building
+
+On the PC with fixfold:
+
+```sh
+make pi-webcam
+```
+
+This writes:
+- `build/pi_webcam/pi_webcam`, for this PC;
+- `build/pi_webcam/pi_webcam-aarch64`, a static binary for a 64-bit Raspberry Pi OS: copy it
+  over, it needs nothing installed. Only built if a cross compiler is set (`CROSS_CC`).
+- `build/pi_webcam/src`, all sources including the generated network. To build on the Pi
+  instead, copy that folder and run:
+
+```sh
+cc -O2 -o pi_webcam *.c
+```
+
+## Using it
+
+```sh
+./pi_webcam            # /dev/video0 at 640x480; Ctrl-C ends
+./pi_webcam -p         # with the network's 28x28 input for each result
+```
+
+It prints a line whenever the result changes:
+
+```
+0  (score 18.5, then 6: 9.3; paper 196, ink 44; 299 us)
+```
+
+- The first field is the digit. A `?` after it means unsure: it led the second best by less than
+  2.5. `-` means no digit was found (an empty page, or no ink).
+- `paper` and `ink` are the grey levels found in the frame.
+- The time is the computing time per frame: the image preparation and the network.
+
+The digit has to be in the middle square of the frame (480×480 of 640×480). There it should
+fill about half to two thirds of the height. Write with a thick dark pen on white paper, in even
+light.
+
+Options:
+- `-d DEVICE`: another camera.
+- `-s WxH`: another frame size (the camera may choose a nearby one).
+- `-a`: a line for every frame.
+- `-w FILE`: writes one frame (raw YUYV) and exits. `-r FILE` classifies it again, e.g. on
+  another machine or after a change to `digit.c`.
+
+## How it works
+
+`pi_webcam.c` reads the camera with V4L2, in YUYV (YUV 4:2:2), which almost all USB webcams
+offer up to 640×480.
+
+`frame.c` averages the frame's middle square down to 96×96 pixels, the region the Uno uses. On
+the Uno this square is the middle 96×96 of a 160×120 frame. From there it is the same code as on
+the Uno (`digit.c`, see its README):
+- levels, ink and threshold;
+- the bounding box scaled to 20 pixels, the centre of mass in the middle;
+- row by row into the network.
+
+## Tests
+
+`make pi-webcam-test`:
+
+- **`frame.c`, `digit.c` and the network.** The 18 MNIST images of the golden file are drawn
+  onto synthetic webcam frames: 640×480 with the digit at three sizes and shifted, and 320×240.
+  The paper darkens towards the corners, and there is noise.
+  - All 72 frames give the same digit as the network on the original image.
+  - Rows with padding (V4L2's `bytesperline`) give the same outputs.
+  - An empty page and a speck are rejected.
+- **`pi_webcam -r`** on one of these frames gives the same digit.
+- **Both again for aarch64** (`CROSS_CC`, static) under QEMU.
+
+The build on the Pi (`cc -O2 -o pi_webcam *.c`) was also checked in a Debian bookworm arm64
+container, with Debian's gcc 12.
+
+## When it does not work
+
+- **`Permission denied`**: the user must be in the group `video`.
+- **`not a camera with streaming capture`**: on a PC with a built-in camera, `/dev/video0` may
+  be another device. Try `-d /dev/video2`, or check `v4l2-ctl --list-devices`.
+- **`no YUYV at 640x480`**: `v4l2-ctl --list-formats-ext` lists what the camera has; try
+  `-s 320x240`. Cameras that only deliver MJPEG are not supported.
+- **Wrong digits**: look at the input with `-p`. If it looks right, it is the network. The CNN
+  was trained on MNIST scans, not on camera images.

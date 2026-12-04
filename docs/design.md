@@ -196,6 +196,7 @@ not share fixfold's code:
 | C | the generated C, natively, from C++, and for aarch64 under QEMU; also with Debian's own gcc in fresh arm64 containers | `make c-test`, `make c-install-test` |
 | C on AVR | the generated C on an ATmega2560 at 16 MHz in simavr (avr-gcc, `-Os`), against the golden files; streamed on an ATmega328P (Arduino Uno); cycles per inference, flash, RAM and stack (painted) | `make c-avr-test` |
 | Uno camera example | `examples/uno_camera`: its image preparation on synthetic camera frames of the MNIST images (the network's result as on the original image); the sketch built with Debian's Arduino core as the IDE builds it, run in simavr with a simulated OV7670 + FIFO, its output equal to the PC's | `make uno-camera-test` |
+| Pi webcam example | `examples/pi_webcam`: the same preparation on synthetic webcam frames (640×480, 320×240, padded rows), the network's result as on the original image; `pi_webcam -r` on a recorded frame; native and aarch64 under QEMU | `make pi-webcam-test` |
 | Synthesis | Quartus alone: resources and timing at 100 MHz on the Agilex 5 | `make check-core` |
 
 Test models: two trained MNIST networks (`tests/models/`) and models with random weights made by
