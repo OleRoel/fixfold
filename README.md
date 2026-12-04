@@ -49,6 +49,8 @@ That is a compile error, not a simulation bug.
   also built with Debian's own gcc on arm64; on an 8-bit AVR at 16 MHz (simulated) the MNIST CNN in
   Q4.4 takes 0.33 s per inference with 5.5 KB of weights in flash, and streamed row by row
   (`--stream`) it fits an Arduino Uno's ATmega328P: 0.35 s, about 1.2 KB of its 2 KB of RAM.
+  [`examples/uno_camera`](examples/uno_camera) reads digits on paper with it through an OV7670
+  camera (tested in simulation).
 
 **Scope and limits.** Supported: Gemm, MatMul, Add (as bias), Relu, LeakyRelu (alpha 2^-k),
 Sigmoid, Tanh, Conv (with padding), MaxPool, Flatten, Reshape, Identity, Dropout, and a final
@@ -84,6 +86,7 @@ cabal run fixfold -- c MODEL.onnx --stream    # ... fed row by row, a few rows p
 make c-test     # generated C against golden files, native and aarch64 under QEMU (~10 s)
 make c-install-test # the install steps on a fresh arm64 Debian (trixie, bookworm) in podman (~3 min)
 make c-avr-test # generated C on an ATmega2560, streamed on an ATmega328P, in simavr (avr-gcc in podman; ~1 min)
+make uno-camera-test # examples/uno_camera (Arduino Uno + OV7670 camera) on synthetic frames and in simavr
 make golden     # simulate the generated design against golden vectors (make golden-avalon: over the bus)
 make measure    # cycle counts of a generated CNN by simulation (generate runs it, and measure-avalon)
 make colour-test # colour input + Conv padding: test models, independent references, golden + golden-avalon (~3 min)
@@ -93,7 +96,7 @@ make inspect    # build and print the graph of the MNIST CNN (ONNX=... for anoth
 Requirements: GHC 9.10 and cabal (Clash 1.10.2 is pinned in `cabal.project`), a C compiler, and
 [uv](https://docs.astral.sh/uv/) for the Python side of the tests (`pyproject.toml`: torch, onnx,
 onnxruntime; uv sets up `.venv` on first use). Optional: an aarch64 cross compiler and
-`qemu-aarch64` (`make c-test`), podman (`make c-install-test`, `make c-avr-test`), Quartus
+`qemu-aarch64` (`make c-test`), podman (`make c-install-test`, `make c-avr-test`, `make uno-camera-test`), Quartus
 (`make check-core`).
 
 Test models: `tests/models/` holds the trained MNIST CNN and MLP and the MLP's golden file

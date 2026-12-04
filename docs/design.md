@@ -195,6 +195,7 @@ not share fixfold's code:
 | Hardware over the bus | the Avalon wrapper with a host's bus sequence (packed and single writes, bus gaps, START while busy) | `make golden-avalon` |
 | C | the generated C, natively, from C++, and for aarch64 under QEMU; also with Debian's own gcc in fresh arm64 containers | `make c-test`, `make c-install-test` |
 | C on AVR | the generated C on an ATmega2560 at 16 MHz in simavr (avr-gcc, `-Os`), against the golden files; streamed on an ATmega328P (Arduino Uno); cycles per inference, flash, RAM and stack (painted) | `make c-avr-test` |
+| Uno camera example | `examples/uno_camera`: its image preparation on synthetic camera frames of the MNIST images (the network's result as on the original image); the sketch built with Debian's Arduino core as the IDE builds it, run in simavr with a simulated OV7670 + FIFO, its output equal to the PC's | `make uno-camera-test` |
 | Synthesis | Quartus alone: resources and timing at 100 MHz on the Agilex 5 | `make check-core` |
 
 Test models: two trained MNIST networks (`tests/models/`) and models with random weights made by

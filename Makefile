@@ -52,7 +52,7 @@ CLASH_EXTS = BinaryLiterals ConstraintKinds DataKinds DeriveAnyClass DeriveGener
              TemplateHaskell TupleSections TypeApplications TypeFamilies TypeOperators
 GHC_CLASH = cd clash && cabal exec -v0 -- ghc -O1 -Wall $(addprefix -X,$(CLASH_EXTS))
 
-.PHONY: help build test example-vhdl generate gen-vhdl measure measure-avalon golden golden-avalon colour-test c-test c-avr-test c-install-test check-core check-model ref-check ref-check-bits bits-test inspect inspect-all clean
+.PHONY: help build test example-vhdl generate gen-vhdl measure measure-avalon golden golden-avalon colour-test c-test c-avr-test c-install-test uno-camera uno-camera-test check-core check-model ref-check ref-check-bits bits-test inspect inspect-all clean
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | sort | awk 'BEGIN {FS = ":.*?## "}; {printf "\033[36m%-30s\033[0m %s\n", $$1, $$2}'
@@ -279,6 +279,22 @@ c-avr-test: build ref-check ref-check-bits ## Generated C on an AVR (AVR_MCU, de
 	    tests/c/avr/run.sh $$n $$m $$g $(C_DIR)/avr $(AVR_UNO) --stream || fail=1; \
 	done; \
 	if [ $$fail = 0 ]; then echo "c-avr-test: PASS"; else echo "c-avr-test: FAIL"; exit 1; fi
+
+# examples/uno_camera: an Arduino Uno reads digits through an OV7670 camera with a FIFO; the MNIST
+# CNN in Q4.4, streamed (uno-camera writes it into the sketch's folder). The test: the sketch's
+# image preparation on synthetic frames, the sketch built for the Uno with Debian's Arduino core
+# and run in simavr with a simulated camera (tests/c/uno_camera).
+UNO_DIR = examples/uno_camera
+
+uno-camera: build ## The Arduino sketch's network: examples/uno_camera/net.c, net.h, fixfold_ops.h
+	@$(RUN) c $(CNN_ONNX) --bits 8 --frac 4 --stream --out $(UNO_DIR)
+
+uno-camera-test: uno-camera $(CNN_GOLDEN) ## examples/uno_camera on synthetic frames, and built for an Uno in simavr with a simulated camera (podman)
+	@command -v $(PODMAN) > /dev/null || { echo "uno-camera-test: needs $(PODMAN)"; exit 1; }
+	@$(PODMAN) image exists $(AVR_IMAGE) && $(PODMAN) run --rm $(AVR_IMAGE) test -d /usr/share/arduino/hardware/arduino/avr/cores/arduino \
+	  || $(PODMAN) build --arch $(AVR_ARCH) -t $(AVR_IMAGE) tests/c/avr
+	@CC="$(CC)" PODMAN="$(PODMAN)" AVR_IMAGE="$(AVR_IMAGE)" tests/c/uno_camera/run.sh $(UNO_DIR) $(CNN_GOLDEN) build/uno_camera \
+	  && echo "uno-camera-test: PASS" || { echo "uno-camera-test: FAIL"; exit 1; }
 
 # The install steps on a fresh Raspberry Pi (tests/c/install.sh): what c-test generated plus
 # tests/c/check.c, no GHC, built with Debian's own gcc in an arm64 container per release.
