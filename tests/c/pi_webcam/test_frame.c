@@ -7,7 +7,8 @@
  *
  * Every MNIST image of GOLDEN.txt is drawn on YUYV frames as a webcam delivers them: 640x480 and
  * 320x240, the digit at several sizes and shifted, on paper that darkens towards the corners,
- * with noise. Checked:
+ * with noise; and on 640x480 with zoom 2 (the middle 192x192), a small digit on a white middle
+ * part of the frame with a dark room around it. Checked:
  *   - the network's result (argmax) equals that of the original image through the same network;
  *   - a frame with padding at the end of each row (bytesperline > 2 * width) gives the same
  *     outputs as without;
@@ -65,7 +66,7 @@ int main(int argc, char **argv)
     if (argc != 2 && argc != 3) { fprintf(stderr, "usage: test_frame GOLDEN.txt [OUTDIR]\n"); return 2; }
     FILE *f = fopen(argv[1], "r");
     if (!f) { perror(argv[1]); return 2; }
-    int frac = 8, n = 0, same = 0, frames = 0, padded_same = 0, rejected = 0;
+    int frac = 8, n = 0, same = 0, frames = 0, padded_same = 0, rejected = 0, zoom_room = 0;
     char word[16];
     while (fscanf(f, "%15s", word) == 1) {
         if (!strcmp(word, "frac")) { if (fscanf(f, "%d", &frac) != 1) return 2; continue; }
@@ -102,7 +103,7 @@ int main(int argc, char **argv)
             int top = (MAXH - (int)(28 * sc)) / 2 + (k * 7 + s * 11) % 31 - 15;
             uint32_t seed0 = seed;
             draw(ink, sc, left, top, MAXW, MAXH, 2 * MAXW);
-            int st = frame_digit(frame, MAXW, MAXH, 2 * MAXW, out);
+            int st = frame_digit(frame, MAXW, MAXH, 2 * MAXW, 0, out);
             frames++;
             if (st == DIGIT_OK && net_argmax(out) == net_argmax(ref)) same++;
             else printf("image %d, 640x480 at %gx: %s\n", k, sc, st == DIGIT_OK ? "another digit" : "rejected");
@@ -117,33 +118,48 @@ int main(int argc, char **argv)
             if (s == 1) { /* the same picture (the same noise) with padded rows */
                 seed = seed0;
                 draw(ink, sc, left, top, MAXW, MAXH, 2 * MAXW + PAD);
-                frame_digit(frame, MAXW, MAXH, 2 * MAXW + PAD, out2);
+                frame_digit(frame, MAXW, MAXH, 2 * MAXW + PAD, 0, out2);
                 padded_same += !memcmp(out, out2, sizeof out);
             }
         }
         /* 320x240, 6 times enlarged */
         draw(ink, 6, 160 - 84 + k % 9 - 4, 120 - 84 + k % 7 - 3, 320, 240, 640);
-        int st = frame_digit(frame, 320, 240, 640, out);
+        int st = frame_digit(frame, 320, 240, 640, 0, out);
         frames++;
         if (st == DIGIT_OK && net_argmax(out) == net_argmax(ref)) same++;
         else printf("image %d, 320x240: %s\n", k, st == DIGIT_OK ? "another digit" : "rejected");
+        /* zoom 2: the digit 5 times enlarged in the middle, a phone screen (white, 220x220) in a
+         * dark room: only the screen is in the region */
+        draw(ink, 5, 320 - 70 + k % 7 - 3, 240 - 70 + k % 5 - 2, MAXW, MAXH, 2 * MAXW);
+        for (int y = 0; y < MAXH; y++)
+            for (int x = 0; x < MAXW; x++)
+                if (x < 320 - 110 || x >= 320 + 110 || y < 240 - 110 || y >= 240 + 110)
+                    frame[(long)y * 2 * MAXW + 2 * x] = (uint8_t)(40 + (x * 7 + y * 3) % 50);
+        st = frame_digit(frame, MAXW, MAXH, 2 * MAXW, 2, out);
+        frames++;
+        if (st == DIGIT_OK && net_argmax(out) == net_argmax(ref)) same++;
+        else printf("image %d, zoom 2: %s\n", k, st == DIGIT_OK ? "another digit" : "rejected");
+        if (k == 0) /* the same frame without zoom: the room is in the region */
+            zoom_room = frame_digit(frame, MAXW, MAXH, 2 * MAXW, 0, out) != DIGIT_OK ||
+                        net_argmax(out) != net_argmax(ref);
     }
     fclose(f);
 
     static const uint8_t blank[28][28];
     int16_t out[NET_OUTPUTS];
     draw(blank, 10, 0, 0, MAXW, MAXH, 2 * MAXW);
-    rejected += frame_digit(frame, MAXW, MAXH, 2 * MAXW, out) != DIGIT_OK;
+    rejected += frame_digit(frame, MAXW, MAXH, 2 * MAXW, 0, out) != DIGIT_OK;
     uint8_t speck[28][28] = {{0}};
     speck[14][14] = 255;
     draw(speck, 4, 300, 220, MAXW, MAXH, 2 * MAXW);
-    rejected += frame_digit(frame, MAXW, MAXH, 2 * MAXW, out) != DIGIT_OK;
-    int small = frame_digit(frame, 64, 48, 128, out) == -1;
+    rejected += frame_digit(frame, MAXW, MAXH, 2 * MAXW, 0, out) != DIGIT_OK;
+    int small = frame_digit(frame, 64, 48, 128, 0, out) == -1 && frame_digit(frame, MAXW, MAXH, 2 * MAXW, 6, out) == -1;
 
     int ok = n > 0 && same == frames && padded_same == n && rejected == 2 && small;
-    printf("pi_webcam frame.c: %d MNIST images on %d webcam frames (640x480 at 3 sizes, 320x240): argmax "
+    printf("pi_webcam frame.c: %d MNIST images on %d webcam frames (640x480 at 3 sizes, 320x240, zoom 2): argmax "
            "as the original %d/%d; padded rows same outputs %d/%d; empty page and speck rejected %d/2, "
-           "small frame refused %s%s\n",
-           n, frames, same, frames, padded_same, n, rejected, small ? "yes" : "no", ok ? "" : "  FAIL");
+           "small frame / too large zoom refused %s; image 0 with the room in the region (no zoom): %s%s\n",
+           n, frames, same, frames, padded_same, n, rejected, small ? "yes" : "no",
+           zoom_room ? "wrong, as on the bench" : "still right", ok ? "" : "  FAIL");
     return !ok;
 }
