@@ -12,6 +12,8 @@
 -- Type parameters (all known at generation time):
 --
 -- * @f@: fractional bits of the Q format (8 for Q8.8);
+-- * @bi@, @bo@ ('denseB' only; 'dense' is 16 and 16): the width of the inputs,
+--   weights and biases, and that of the outputs (they saturate to bo bits);
 -- * @ni@, @q@, @s@: the input arrives as @ni@ beats of q * s values
 --   (nIn = ni * q * s; q * s is the producer's beat width). @s@ inputs are
 --   taken per cycle (SIMD), so a beat holds @q@ slices of @s@;
@@ -41,7 +43,7 @@
 -- sum over a slice, the 48-bit adder and the saturation each get a cycle):
 --
 -- > t    read address (weight ROM, input RAM, bias ROM)
--- > t+1  data arrives: products x * w                 -> sMul   (only for s > 1)
+-- > t+1  data arrives: products x * w (bi x bi bits)  -> sMul   (only for s > 1)
 -- > t+2  sum of the slice's s products                -> sProd
 -- > t+3  accumulate (start from the bias)             -> sAcc; after the last input -> sFin
 -- > t+4  rescale and saturate                         -> output queue (head: the output beat)
@@ -59,7 +61,7 @@
 -- holds @W[g*pe + k][c*s + j]@ for k = 0 .. pe-1, j = 0 .. s-1 (k-major).
 -- Bias ROM: nf words, word g holds
 -- @b[g*pe + k]@. Arithmetic as 'Blocks.Fixed' (docs/formats.md).
-module Blocks.Dense (dense, stages, Depth) where
+module Blocks.Dense (dense, denseB, stages, Depth) where
 
 import Clash.Prelude
 import Data.Maybe (isJust)
@@ -72,7 +74,7 @@ import Blocks.Stream (Block)
 -- per group being nIn / s = ni * q.
 type Depth ni q = 1 + Div (4 + ni * q) (ni * q)
 
-data St ni q s nf pe d = St
+data St bi bo ni q s nf pe d = St
   { sFull  :: Vec 2 Bool             -- ^ input bank holds a whole vector not yet computed
   , sWb    :: Index 2                -- ^ bank being loaded
   , sLd    :: Index ni               -- ^ next input beat to store there
@@ -84,18 +86,19 @@ data St ni q s nf pe d = St
   , sInfl  :: Index (d + 1)          -- ^ groups started and not yet taken
   , sPend  :: Maybe (Index q, Bool, Bool)
     -- ^ read issued last cycle, its data arrives now: slice, first and last of the group
-  , sMul   :: Maybe (Vec pe (Vec s (Signed 32)), Maybe (Vec pe Value), Bool)
+  , sMul   :: Maybe (Vec pe (Vec s (Signed (bi + bi))), Maybe (Vec pe (Signed bi)), Bool)
     -- ^ (s > 1) the slice's products per neuron; biases on the first input; last input?
-  , sProd  :: Maybe (Vec pe (Signed (31 + s)), Maybe (Vec pe Value), Bool)
-    -- ^ per neuron the sum of the slice's s products (31 + s bits: no overflow);
+  , sProd  :: Maybe (Vec pe (Signed (bi + bi + s - 1)), Maybe (Vec pe (Signed bi)), Bool)
+    -- ^ per neuron the sum of the slice's s products (2 bi - 1 + s bits: no overflow);
     -- the biases on the group's first input; last input?
   , sAcc   :: Vec pe Acc
   , sFin   :: Maybe (Vec pe Acc)     -- ^ finished accumulators of the group, rescaled next
-  , sQ     :: Vec d (Vec pe Value)   -- ^ output queue (d = Depth ni q entries), head first
+  , sQ     :: Vec d (Vec pe (Signed bo)) -- ^ output queue (d = Depth ni q entries), head first
   , sQn    :: Index (d + 1)          -- ^ beats in the queue
   }
   deriving (Generic, NFDataX)
 
+-- | The 16-bit layer (Q(16-f).f): 'denseB' with bi = bo = 16.
 dense
   :: forall f ni q s nf pe dom.
      ( HiddenClockResetEnable dom
@@ -105,14 +108,26 @@ dense
   => Rom dom (ni * q * nf) (Vec (pe * s) Value) -- ^ weights
   -> Rom dom nf (Vec pe Value)                  -- ^ biases
   -> Block dom (Vec (q * s) Value) (Vec pe Value)
-dense wRom bRom (inp, rdy) = (out, rdyUp)
+dense = denseB @f @16 @16 @ni @q @s @nf @pe
+
+-- | The layer with bi-bit inputs, weights and biases and bo-bit outputs.
+denseB
+  :: forall f bi bo ni q s nf pe dom.
+     ( HiddenClockResetEnable dom
+     , KnownNat f, KnownNat bi, KnownNat bo, KnownNat ni, KnownNat q, KnownNat s, KnownNat nf, KnownNat pe
+     , 1 <= bi, 1 <= bo, 1 <= ni, 1 <= q, 1 <= s, 1 <= nf, 1 <= pe
+     , KnownNat (Depth ni q), 1 <= Depth ni q )
+  => Rom dom (ni * q * nf) (Vec (pe * s) (Signed bi)) -- ^ weights
+  -> Rom dom nf (Vec pe (Signed bi))                  -- ^ biases
+  -> Block dom (Vec (q * s) (Signed bi)) (Vec pe (Signed bo))
+denseB wRom bRom (inp, rdy) = (out, rdyUp)
   where
     (out, rdyUp, wr, wA, bA, xA) = unbundle (mealy step s0 (bundle (inp, rdy, xWord, wRd, bRd)))
     xWord = blockRam (replicate (SNat @(2 * ni)) (repeat 0)) xA wr
     wRd = wRom wA
     bRd = bRom bA
 
-    s0 :: St ni q s nf pe (Depth ni q)
+    s0 :: St bi bo ni q s nf pe (Depth ni q)
     s0 = St (repeat False) 0 0 0 0 0 0 0 0 Nothing Nothing Nothing (repeat 0) Nothing (repeat (repeat 0)) 0
 
     depth = natToNum @(Depth ni q) :: Index (Depth ni q + 1)
@@ -149,7 +164,7 @@ dense wRom bRom (inp, rdy) = (out, rdyUp)
 
         -- t+2: sum over the slice (s = 1: straight from the products, no register)
         sumIn = if natToNum @s == (1 :: Integer) then mul' else sMul s
-        prod' = (\(ps, b, l) -> (map (sum . map resize) ps :: Vec pe (Signed (31 + s)), b, l)) <$> sumIn
+        prod' = (\(ps, b, l) -> (map (sum . map resize) ps :: Vec pe (Signed (bi + bi + s - 1)), b, l)) <$> sumIn
 
         -- t+3: accumulate; after the group's last input the result goes to sFin
         (acc', fin') = case sProd s of
@@ -159,7 +174,7 @@ dense wRom bRom (inp, rdy) = (out, rdyUp)
              in (a, if lastG then Just a else Nothing)
 
         -- t+4: rescale -> the output queue (behind the beats already there)
-        done = map (rescale @f) <$> sFin s
+        done = map (rescale @f @bo) <$> sFin s
         taken = sQn s /= 0 && r
         (q1, n1) = if taken then (sQ s <<+ repeat 0, sQn s - 1) else (sQ s, sQn s)
         (q2, n2) = case done of

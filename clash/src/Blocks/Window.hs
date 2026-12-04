@@ -10,7 +10,7 @@
 -- convolution and max pooling.
 --
 -- An image stream carries one pixel per beat, all @c@ channels of it
--- (@Vec c Value@), in raster order (row 0 left to right, then row 1, ...),
+-- (@Vec c a@), in raster order (row 0 left to right, then row 1, ...),
 -- @h@ rows of @w@ pixels per image, images back to back.
 --
 -- A convolution (square kernel @k@, stride 1, no padding) is
@@ -31,7 +31,6 @@ module Blocks.Window
 import Clash.Prelude
 import Data.Maybe (isJust, isNothing)
 
-import Blocks.Fixed (Value)
 import Blocks.Stream (Block)
 
 -- | Sliding k x k window over an h x w image of c channels: one output beat
@@ -44,10 +43,10 @@ import Blocks.Stream (Block)
 -- fill the register. One pixel per cycle; ready to upstream is low only while
 -- an output beat waits to be taken. Registers: ((k-1) * w + k) * c values.
 slidingWindow
-  :: forall k h w c dom.
-     (HiddenClockResetEnable dom, KnownNat k, KnownNat h, KnownNat w, KnownNat c, 1 <= k, 1 <= h, 1 <= w, k <= h, k <= w)
-  => Block dom (Vec c Value) (Vec (k * k * c) Value)
-slidingWindow = slidingWindowCrop @k @h @w @c @(h + 1 - k) @(w + 1 - k)
+  :: forall k h w c a dom.
+     (HiddenClockResetEnable dom, KnownNat k, KnownNat h, KnownNat w, KnownNat c, 1 <= k, 1 <= h, 1 <= w, k <= h, k <= w, NFDataX a, Num a)
+  => Block dom (Vec c a) (Vec (k * k * c) a)
+slidingWindow = slidingWindowCrop @k @h @w @c @(h + 1 - k) @(w + 1 - k) @a
 
 -- | 'slidingWindow' that emits only the windows of the output pixels (y, x)
 -- with y < ho and x < wo (the top-left ho x wo of the (h-k+1) x (w-k+1)
@@ -57,13 +56,14 @@ slidingWindow = slidingWindowCrop @k @h @w @c @(h + 1 - k) @(w + 1 - k)
 -- starts the next inference then, and its CYCLES must not depend on
 -- when). The rest of the image is still consumed, one pixel per cycle.
 slidingWindowCrop
-  :: forall k h w c ho wo dom.
+  :: forall k h w c ho wo a dom.
      ( HiddenClockResetEnable dom, KnownNat k, KnownNat h, KnownNat w, KnownNat c, KnownNat ho, KnownNat wo
-     , 1 <= k, 1 <= h, 1 <= w, k <= h, k <= w, 1 <= ho, 1 <= wo, ho + k <= h + 1, wo + k <= w + 1 )
-  => Block dom (Vec c Value) (Vec (k * k * c) Value)
+     , 1 <= k, 1 <= h, 1 <= w, k <= h, k <= w, 1 <= ho, 1 <= wo, ho + k <= h + 1, wo + k <= w + 1
+     , NFDataX a, Num a )
+  => Block dom (Vec c a) (Vec (k * k * c) a)
 slidingWindowCrop (inp, rdy) = unbundle (mealy step s0 (bundle (inp, rdy)))
   where
-    s0 :: (Vec ((k - 1) * w + k) (Vec c Value), Index h, Index w, Maybe (Vec (k * k * c) Value))
+    s0 :: (Vec ((k - 1) * w + k) (Vec c a), Index h, Index w, Maybe (Vec (k * k * c) a))
     s0 = (repeat (repeat 0), 0, 0, Nothing)
 
     step (sr, y, x, o) (i, r) = ((sr', y', x', o'), (o, up))
@@ -95,14 +95,14 @@ slidingWindowCrop (inp, rdy) = unbundle (mealy step s0 (bundle (inp, rdy)))
 -- the stream gets (h+2p)(w+2p) beats instead of h w; registers: the position
 -- and one output beat.
 pad
-  :: forall p h w c dom.
-     (HiddenClockResetEnable dom, KnownNat p, KnownNat h, KnownNat w, KnownNat c, 1 <= h, 1 <= w)
-  => Block dom (Vec c Value) (Vec c Value)
+  :: forall p h w c a dom.
+     (HiddenClockResetEnable dom, KnownNat p, KnownNat h, KnownNat w, KnownNat c, 1 <= h, 1 <= w, NFDataX a, Num a)
+  => Block dom (Vec c a) (Vec c a)
 pad (inp, rdy) = (out, up)
   where
     (out, up) = unbundle (mealy step s0 (bundle (inp, rdy)))
 
-    s0 :: (Index (h + 2 * p), Index (w + 2 * p), Maybe (Vec c Value))
+    s0 :: (Index (h + 2 * p), Index (w + 2 * p), Maybe (Vec c a))
     s0 = (0, 0, Nothing)
 
     pp = natToNum @p :: Int
@@ -131,12 +131,12 @@ pad (inp, rdy) = (out, up)
 -- output column) holds the cells of the current output row. One pixel per
 -- cycle; registers: (w div k) * c values.
 maxPool
-  :: forall k h w c dom.
-     (HiddenClockResetEnable dom, KnownNat k, KnownNat h, KnownNat w, KnownNat c, 1 <= k, 1 <= h, 1 <= w, k <= h, k <= w)
-  => Block dom (Vec c Value) (Vec c Value)
+  :: forall k h w c a dom.
+     (HiddenClockResetEnable dom, KnownNat k, KnownNat h, KnownNat w, KnownNat c, 1 <= k, 1 <= h, 1 <= w, k <= h, k <= w, NFDataX a, Num a, Ord a)
+  => Block dom (Vec c a) (Vec c a)
 maxPool (inp, rdy) = unbundle (mealy step s0 (bundle (inp, rdy)))
   where
-    s0 :: (Vec (Div w k) (Vec c Value), Index h, Index w, Maybe (Vec c Value))
+    s0 :: (Vec (Div w k) (Vec c a), Index h, Index w, Maybe (Vec c a))
     s0 = (repeat (repeat 0), 0, 0, Nothing)
 
     kk = natToNum @k :: Int

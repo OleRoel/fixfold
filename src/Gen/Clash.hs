@@ -33,6 +33,7 @@ module Gen.Clash
   , coreCycles
   , goldenCopy
   , describeStage
+  , optsFmt
   ) where
 
 import Control.Monad (when)
@@ -41,7 +42,7 @@ import qualified Data.Vector.Unboxed as U
 import Numeric (showHex)
 
 import Gen.Golden (Golden (..), parseGolden, renderGolden)
-import Gen.Quant (QConv (..), QLayer (..), QOp (..), actTable, q16, convOutH, convOutW, netHashOps, qOpIn)
+import Gen.Quant (Fmt (..), QConv (..), QLayer (..), QOp (..), actTable, convOutH, convOutW, fmtName, netHashOps, qOpIn)
 import Onnx.Chain (Act (..), actName)
 
 data Opts = Opts
@@ -58,7 +59,13 @@ data Opts = Opts
   , oCoreCycles :: Maybe Int
     -- ^ CNNs with --top nncore: CYCLES measured over the bus (with backpressure the
     -- wrapper's input queue loses cycles, so it is more than latency + overhead)
+  , oBits   :: Int
+    -- ^ value width B (16; less: Blocks.Dense.denseB, the last layer's outputs 16 bit)
   }
+
+-- | The number format of the options.
+optsFmt :: Opts -> Fmt
+optsFmt o = Fmt (oBits o) (oFrac o)
 
 -- | Which top level the design gets. 'TopNet': the stream top level in the
 -- network module (entity named after it). 'TopNNCore': in addition module
@@ -287,8 +294,8 @@ coreCycles o sts
 -- If the file's hash is the network's, its vectors are kept; otherwise the
 -- outputs are computed from the file's inputs ('renderGolden'), which must
 -- have the network's number of inputs.
-goldenCopy :: Int -> [QOp] -> [Stage] -> Int -> String -> Either String String
-goldenCopy frac ops sts cycles txt
+goldenCopy :: Fmt -> [QOp] -> [Stage] -> Int -> String -> Either String String
+goldenCopy fmt ops sts cycles txt
   | [h | ["hash", h] <- map words ls] == [want] = Right (unlines (map fix ls))
   | otherwise = do
       g <- parseGolden txt
@@ -296,9 +303,9 @@ goldenCopy frac ops sts cycles txt
           nIn = case ops of op : _ -> qOpIn op; [] -> 0
       when (any ((/= nIn) . length) xs) $
         Left ("its input vectors do not have the network's " ++ show nIn ++ " inputs")
-      Right (unlines (map fix (lines (renderGolden (q16 frac) ops xs))))
+      Right (unlines (map fix (lines (renderGolden fmt ops xs))))
   where
-    want = "0x" ++ showHex (netHashOps (q16 frac) ops) ""
+    want = "0x" ++ showHex (netHashOps fmt ops) ""
     ls = lines txt
     fix l = case words l of
       ["cycles", _] -> "cycles " ++ show cycles
@@ -385,7 +392,7 @@ render o ops sts =
       , "  -> Signal dom (BitVector 32) -> Signal dom (BitVector 32)"
       , "core = nnCoreAvalon @N.InBeats @_ @N.OutBeats @_ @N.InPlane hdr N.net"
       , "  where"
-      , "    hdr = Header (fromInteger N.netHash) (fromIntegral N.fracBits) (fromIntegral N.layerCount)"
+      , "    hdr = Header (fromInteger N.netHash) (fromIntegral N.fracBits) (fromIntegral N.valueBits) (fromIntegral N.layerCount)"
       , "                 (fromIntegral (min 255 N.maxMacs))"
       , ""
       , "topEntity"
@@ -405,7 +412,12 @@ render o ops sts =
       ]
     romName :: Int -> String -> FilePath
     romName k what = oModule o ++ ".layer" ++ show k ++ "." ++ what
-    hash = netHashOps (q16 (oFrac o)) ops
+    fmt = optsFmt o
+    bits = oBits o
+    hash = netHashOps fmt ops
+    -- the type of a value in the generated code (B bits; the outputs are always Value)
+    valT = if bits == 16 then "Value" else "(Signed " ++ show bits ++ ")"
+    lastMacK = length layers - 1
     -- (plan: at least one stage, the last one dense)
     lastF = case reverse folds of
       f : _ -> f
@@ -430,9 +442,9 @@ render o ops sts =
     tableLines = concat
       [ [ ""
         , "-- | " ++ actName a ++ " table (Gen.Quant.actTable, Blocks.Act.lutAct): 1024 entries over [-8, 8)."
-        , tableName a ++ " :: Vec 1024 Value"
-        , tableName a ++ " = $(listToVecTH ([" ++ intercalate ", " (map show (U.toList tb)) ++ "] :: [Value]))" ]
-      | a <- tableActs, Just tb <- [actTable (q16 (oFrac o)) a] ]
+        , tableName a ++ " :: Vec 1024 " ++ valT
+        , tableName a ++ " = $(listToVecTH ([" ++ intercalate ", " (map show (U.toList tb)) ++ "] :: [" ++ valT ++ "]))" ]
+      | a <- tableActs, Just tb <- [actTable fmt a] ]
     isLeaky a = case a of LeakyReLU _ -> True; _ -> False
     windowImports =
       [ n | (n, used) <- [ ("collect", or [fNf fd > 1 | SConv _ _ _ _ _ _ _ fd <- sts]), ("maxPool", or [True | SPool {} <- sts])
@@ -441,7 +453,7 @@ render o ops sts =
                          , ("slidingWindowCrop", or [cropped st | st@SConv {} <- sts]) ], used ]
     cropped (SConv kk p h w _ (ho, wo) _ _) = (ho, wo) /= (h + 2 * p - kk + 1, w + 2 * p - kk + 1)
     cropped _ = False
-    inT = "Vec " ++ show inWidth ++ " Value"
+    inT = "Vec " ++ show inWidth ++ " " ++ valT
     outT = "Vec " ++ show (fPe lastF) ++ " Value"
 
     top = unlines $
@@ -453,23 +465,23 @@ render o ops sts =
       , "-- Output of fixfold: use it, and the hardware built from it, under terms of your choice"
       , "-- (fixfold Output Exception)."
       , "--"
-      , "-- Q" ++ show (16 - oFrac o) ++ "." ++ show (oFrac o) ++ ", network hash 0x" ++ showHex hash "" ++ " (docs/formats.md)."
+      , "-- " ++ fmtName fmt ++ (if bits /= 16 then " (outputs 16 bit)" else "") ++ ", network hash 0x" ++ showHex hash "" ++ " (docs/formats.md)."
       , "-- Input: " ++ show inBeats ++ " beats of width " ++ show inWidth ++ " per vector; output: "
           ++ show (fNf lastF) ++ " beats of width " ++ show (fPe lastF) ++ "."
       , "--"
       ]
       ++ headerLines
       ++ [ "module " ++ oModule o
-             ++ " (topEntity, net, InBeats, OutBeats, InPlane, netHash, fracBits, layerCount, maxMacs, throughputCycles, latencyCycles) where"
+             ++ " (topEntity, net, InBeats, OutBeats, InPlane, netHash, fracBits, valueBits, layerCount, maxMacs, throughputCycles, latencyCycles) where"
          , ""
          , "import Clash.Prelude"
          , ""
          ]
       ++ [ "import Blocks.Act (" ++ intercalate ", " actImports ++ ")" | not (null actImports) ]
-      ++ [ "import Blocks.Dense (dense)"
+      ++ [ "import Blocks.Dense (" ++ (if bits == 16 then "dense" else "denseB") ++ ")"
          , "import Blocks.Domain (Dom100)"
          , "import Blocks.Fixed (Value)"
-         , "import Blocks.Rom (blobRom, loadRom)"
+         , "import Blocks.Rom (blobRom, " ++ (if bits == 16 then "loadRom" else "loadRomB") ++ ")"
          , "import Blocks.Stream (Block, (|>))"
          ]
       ++ [ "import Blocks.Window (" ++ intercalate ", " windowImports ++ ")" | not (null windowImports) ]
@@ -487,6 +499,10 @@ render o ops sts =
          , "-- | Fractional bits f of the Q format."
          , "fracBits :: Int"
          , "fracBits = " ++ show (oFrac o)
+         , ""
+         , "-- | Value width B (bits) of inputs, weights and inner values; the outputs are 16 bit."
+         , "valueBits :: Int"
+         , "valueBits = " ++ show bits
          , ""
          , "-- | Input beats per vector (of the input beat width) and output beats per vector."
          , "type InBeats = " ++ show inBeats
@@ -566,16 +582,23 @@ render o ops sts =
 
     denseLines :: String -> Int -> QLayer -> Fold -> [String]
     denseLines pre k l (Fold ni pin nf pe s) =
-      [ pre ++ "dense @" ++ show (oFrac o) ++ " @" ++ show ni ++ " @" ++ show (pin `div` s)
+      [ pre ++ denseCall ++ " @" ++ show ni ++ " @" ++ show (pin `div` s)
           ++ " @" ++ show s ++ " @" ++ show nf ++ " @" ++ show pe
-      , "      (blobRom $(loadRom " ++ show (pe * s) ++ " " ++ show (romName k "weights") ++ "))"
-      , "      (blobRom $(loadRom " ++ show pe ++ " " ++ show (romName k "biases") ++ "))"
+      , "      (blobRom $(" ++ romSplice ++ show (pe * s) ++ " " ++ show (romName k "weights") ++ "))"
+      , "      (blobRom $(" ++ romSplice ++ show pe ++ " " ++ show (romName k "biases") ++ "))"
       ]
       ++ case qAct l of
         Linear -> []
         ReLU -> ["  |> actS relu"]
         LeakyReLU sh -> ["  |> actS (leakyRelu @" ++ show sh ++ ")"]
-        a -> ["  |> actS (lutAct @" ++ show (oFrac o) ++ " " ++ tableName a ++ ")"]
+        a -> ["  |> actS (lutAct @" ++ show (oFrac o) ++ " " ++ (if outBits == bits then tableName a else "(map resize " ++ tableName a ++ ")") ++ ")"]
+      where
+        -- the last layer saturates to 16 bits (Gen.Quant.forwardNet)
+        outBits = if k == lastMacK then 16 else bits
+        denseCall
+          | bits == 16 = "dense @" ++ show (oFrac o)
+          | otherwise = "denseB @" ++ show (oFrac o) ++ " @" ++ show bits ++ " @" ++ show outBits
+        romSplice = if bits == 16 then "loadRom " else "loadRomB " ++ show bits ++ " "
 
     -- ROM layouts of Blocks.Dense: weights g * nIn/s + c -> W[g*pe + k][c*s + j] (k-major),
     -- biases g -> b[g*pe + k]

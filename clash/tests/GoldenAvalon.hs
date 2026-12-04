@@ -41,7 +41,8 @@ import qualified Net
 type BusIn = (BitVector 12, C.Bit, C.Bit, BitVector 32)
 
 data Chk
-  = Running Int | Idle Int | Ident | Hash | Cycles | Count Int | Argmax Int | Out Int Int
+  = Running Int | Idle Int | Ident | Hash | Format | Cycles | Count Int | Argmax Int | Out Int Int
+  | Input Integer -- ^ an input read back: saturated to Net.valueBits
 
 data Op = Wr Int Integer | Rd Int Chk | Nop
 
@@ -85,8 +86,14 @@ expectedCycles = NNCore.expectedCycles
 busOps :: Golden -> Int -> [Bool] -> Bool -> [Op]
 busOps g n gaps extraStart =
   withGaps (replicate 4 Nop ++ writes 1) ++ concatMap segment [1 .. n] ++ results n ++ [Rd 0x2 (Idle n), Nop, Nop]
+    -- inputs beyond the value width, read back while idle: saturated
+    ++ [Wr (0x400 + i) x | (i, x) <- zip [0 ..] probes] ++ [Nop]
+    ++ [Rd (0x400 + i) (Input (max (negate maxV - 1) (min maxV x))) | (i, x) <- zip [0 ..] probes] ++ [Nop]
   where
     vec k = gVectors g !! (k - 1)
+    maxV = 2 ^ (Net.valueBits - 1) - 1
+    -- (resize keeps the sign bit of a Signed: +-300 tell saturation from it, +-2^15 do not)
+    probes = [32767, -32768, 300, -300]
     writes k
       | k > n = []
       | odd k = [Wr (0xC00 + j) (packPair p) | (j, p) <- zip [0 ..] (pairs xs)]
@@ -97,7 +104,7 @@ busOps g n gaps extraStart =
     pairs [a] = [(a, 0)]
     pairs [] = []
     results k =
-      [Rd 0x0 Ident, Rd 0x3 Hash, Rd 0x7 Cycles, Rd (0x8 + bufOf k) (Argmax k), Rd 0xA (Count k)]
+      [Rd 0x0 Ident, Rd 0x3 Hash, Rd 0x6 Format, Rd 0x7 Cycles, Rd (0x8 + bufOf k) (Argmax k), Rd 0xA (Count k)]
         ++ [Rd (0x800 + 0x200 * bufOf k + o) (Out k o) | o <- [0 .. gOutputs g - 1]]
     startOf k = [Wr 0x1 1, Nop, Rd 0x2 (Running k)] ++ [Wr 0x1 1 | extraStart]
     -- Segment k: START k, then (while k computes) read the results of k-1 and
@@ -116,7 +123,9 @@ check g (c, v) = case c of
   Idle k -> [(k, printf "final STATUS 0x%x: want DONE, not BUSY" iv) | testBit v 0 || not (testBit v 1)]
   Ident -> [(0, printf "ID 0x%08x" iv) | iv /= toInteger coreId]
   Hash -> [(0, printf "HASH 0x%08x /= 0x%08x" iv (gHash g)) | iv /= gHash g]
+  Format -> [(0, printf "FORMAT 0x%08x /= 0x%08x" iv format) | iv /= format]
   Cycles -> [(0, printf "CYCLES %d /= %d" iv expectedCycles) | iv /= toInteger expectedCycles]
+  Input e -> [(0, printf "INPUT read back %d /= %d" (signed32 v) e) | signed32 v /= e]
   Count k -> [(k, printf "DONE_COUNT %d /= %d" iv k) | iv /= toInteger k]
   Argmax k -> let (_, _, am) = gVectors g !! (k - 1) in [(k, printf "ARGMAX %d /= %d" iv am) | iv /= toInteger am]
   Out k o ->
@@ -126,6 +135,8 @@ check g (c, v) = case c of
   where
     iv = toInteger v
     bit i = if testBit v i then 1 else 0 :: Int
+    -- [7:0] frac, [15:8] value bits, [23:16] layers, [31:24] lanes (docs/formats.md, section 5)
+    format = toInteger (Net.fracBits + Net.valueBits * 256 + Net.layerCount * 65536 + min 255 Net.maxMacs * 16777216)
 
 -- | One run: the number of failed vectors (and whether a general check failed).
 run :: Golden -> Int -> String -> [Op] -> IO Bool

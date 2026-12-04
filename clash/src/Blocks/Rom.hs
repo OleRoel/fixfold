@@ -10,12 +10,14 @@
 --
 -- ROM file format (docs/formats.md, section 4): one ROM word per line,
 -- @p@ decimal integers, element 0 first. In the 'MemBlob' word element 0 is
--- the most significant, which is the order 'unpack' gives a 'Vec'.
+-- the most significant, which is the order 'unpack' gives a 'Vec'. Values are
+-- 16 bit ('loadRom') or b bit ('loadRomB').
 module Blocks.Rom
   ( Rom
   , blobRom
   , listRom
   , loadRom
+  , loadRomB
   ) where
 
 import Clash.Prelude hiding (someNatVal)
@@ -26,8 +28,6 @@ import Language.Haskell.TH (ExpQ, Loc (..), Q, location, runIO)
 import Language.Haskell.TH.Syntax (addDependentFile)
 import qualified Prelude as P
 import System.FilePath (takeDirectory, (</>))
-
-import Blocks.Fixed (Value)
 
 -- | A ROM of @d@ words: read address in cycle t, its word in cycle t+1
 -- (read latency 1, like 'blockRam').
@@ -42,8 +42,8 @@ type Rom dom d a = Signal dom (Index d) -> Signal dom a
 -- which is a parenthesised expression, not an array, and Quartus rejects it.
 -- So the generator pads one-line ROM files to two lines.
 blobRom
-  :: (HiddenClock dom, HiddenEnable dom, KnownNat n, KnownNat d, KnownNat p, d <= n)
-  => MemBlob n (p * 16) -> Rom dom d (Vec p Value)
+  :: (HiddenClock dom, HiddenEnable dom, KnownNat n, KnownNat d, KnownNat p, KnownNat b, d <= n)
+  => MemBlob n (p * b) -> Rom dom d (Vec p (Signed b))
 blobRom blob = fmap unpack . romBlob blob
 
 -- | Simulation-only ROM from a list of words (address 0 first).
@@ -56,7 +56,11 @@ listRom ws = delay (deepErrorX "listRom: no read yet") . fmap (arr A.!)
 -- (path relative to the directory of the module that uses the splice).
 -- The blob's depth is the number of lines.
 loadRom :: P.Int -> FilePath -> ExpQ
-loadRom p rel = do
+loadRom = loadRomB 16
+
+-- | As 'loadRom', with values of b bits (2 .. 16); a value outside the range fails.
+loadRomB :: P.Int -> P.Int -> FilePath -> ExpQ
+loadRomB b p rel = do
   loc <- location
   let path = takeDirectory (loc_filename loc) </> rel
   addDependentFile path
@@ -64,6 +68,10 @@ loadRom p rel = do
   case [r | r <- rows, P.length r P./= p] of
     [] -> P.pure ()
     r : _ -> P.fail (path P.++ ": a row has " P.++ P.show (P.length r) P.++ " values, expected " P.++ P.show p)
-  let word = P.foldl (\acc v -> acc P.* 65536 P.+ (v `P.mod` 65536)) 0
-  case someNatVal (P.fromIntegral (16 P.* p)) of
+  let range = 2 P.^ b :: P.Integer
+  case [v | r <- rows, v <- r, v P.< P.negate (range `P.div` 2) P.|| v P.>= range `P.div` 2] of
+    [] -> P.pure ()
+    v : _ -> P.fail (path P.++ ": the value " P.++ P.show v P.++ " does not fit " P.++ P.show b P.++ " bits")
+  let word = P.foldl (\acc v -> acc P.* range P.+ (v `P.mod` range)) 0
+  case someNatVal (P.fromIntegral (b P.* p)) of
     SomeNat (_ :: Proxy w) -> memBlobTH Nothing (P.map (P.fromInteger . word) rows :: [BitVector w])

@@ -17,22 +17,21 @@ module Blocks.Act
 
 import Clash.Prelude
 
-import Blocks.Fixed (Value)
 import Blocks.Stream (Block, mapS)
 
-relu :: Value -> Value
+relu :: KnownNat b => Signed b -> Signed b
 relu = max 0
 
 -- | LeakyReLU with slope 2^-k: negative values shifted right by k (floor).
-leakyRelu :: forall k. KnownNat k => Value -> Value
+leakyRelu :: forall k b. (KnownNat k, KnownNat b) => Signed b -> Signed b
 leakyRelu x
   | x < 0 = x `shiftR` natToNum @k
   | otherwise = x
 
 -- | A table activation (Sigmoid, Tanh; fixfold Gen.Quant.actTable): x
 -- (f fractional bits) clamped to [-8, 8), then the entry of (x + 8) in steps
--- of 1/64. Combinational: a ROM of 1024 values per element.
-lutAct :: forall f. KnownNat f => Vec 1024 Value -> Value -> Value
+-- of 1/64. Combinational: a ROM of 1024 values per element. Any width b <= 16.
+lutAct :: forall f b. (KnownNat f, KnownNat b) => Vec 1024 (Signed b) -> Signed b -> Signed b
 lutAct tbl x = tbl !! i
   where
     f = natToNum @f :: Int
@@ -42,5 +41,5 @@ lutAct tbl x = tbl !! i
     i = bitCoerce (resize (bitCoerce sh :: Unsigned 22) :: Unsigned 10) :: Index 1024
 
 -- | Apply an activation to all p elements of every beat. Combinational.
-actS :: (Value -> Value) -> Block dom (Vec p Value) (Vec p Value)
+actS :: (a -> a) -> Block dom (Vec p a) (Vec p a)
 actS f = mapS (map f)

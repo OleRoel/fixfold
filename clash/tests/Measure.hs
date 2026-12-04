@@ -34,8 +34,8 @@ import Blocks.Stream (Block)
 import qualified Net
 
 lastBeats
-  :: forall pin pe. (KnownNat pin, KnownNat pe)
-  => (C.HiddenClockResetEnable Dom100 => Block Dom100 (Vec pin Value) (Vec pe Value))
+  :: forall bi pin pe. (KnownNat bi, KnownNat pin, KnownNat pe)
+  => (C.HiddenClockResetEnable Dom100 => Block Dom100 (Vec pin (C.Signed bi)) (Vec pe Value))
   -> Int -> Int -> Int -> [Int]
 lastBeats blk inBeats outBeats n =
   take n [k | (k, j) <- zip (findIndices taken t) [1 :: Int ..], j `mod` outBeats == 0]

@@ -14,7 +14,7 @@ bits, Q(B-f).f; the default is `B = 16`, `f = 8` (Q8.8; `--frac F` changes f, `-
 B, 2 <= B <= 16, 0 <= f <= B). The outputs of the network are 16 bit for every B (below). The
 reference is `Gen.Quant` (`forwardNet`); the hardware (`clash/src/Blocks/Fixed.hs`, `Act.hs`,
 `Window.hs`) and the C target (`c/fixfold_ops.h`) compute the same integers, bit for bit.
-`fixfold check`, `golden` and `c` take `--bits`; `generate` makes 16-bit designs only, so far.
+`fixfold check`, `golden`, `c` and `generate` take `--bits` (`generate` not with `--qnet`).
 
 `sat_B(v) = clamp(v, -2^(B-1), 2^(B-1) - 1)`, for B = 16 `clamp(v, -32768, 32767)`.
 
@@ -120,7 +120,8 @@ out ...
 
 `fixfold generate` writes, next to `Net.hs`, two files per layer with multipliers (dense layer
 or convolution), `Net.layerK.weights` and `Net.layerK.biases` (K counts those layers from 0).
-`Blocks.Rom.loadRom` reads them at Clash compile time.
+`Blocks.Rom.loadRom` reads them at Clash compile time (`loadRomB` with `--bits B`: B bits per value
+in the ROM word).
 
 - One ROM word per line, the values of the word as decimal integers separated by spaces, element
   0 first.
@@ -151,7 +152,7 @@ offsets:
 | 0x000C | NET_HASH | RO | the network hash (section 2) |
 | 0x0010 | N_INPUTS | RO | number of inputs |
 | 0x0014 | N_OUTPUTS | RO | number of outputs |
-| 0x0018 | FORMAT | RO | [7:0] f, [15:8] 16 (value width), [23:16] layers, [31:24] lanes |
+| 0x0018 | FORMAT | RO | [7:0] f, [15:8] B (value width, 16 by default), [23:16] layers, [31:24] lanes |
 | 0x001C | CYCLES | RO | cycles of the last completed inference |
 | 0x0020 | ARGMAX0 | RO | argmax of output buffer 0 |
 | 0x0024 | ARGMAX1 | RO | argmax of output buffer 1 |
@@ -162,6 +163,8 @@ offsets:
 | 0x3000 + 4k | INPUT_PACKED[k] | WO | INPUT[2k] = bits 15..0, INPUT[2k+1] = bits 31..16 |
 
 - At most 1024 inputs (the INPUT window); larger networks are rejected by the generator.
+- With B < 16 (`--bits`) an input written (INPUT or a half of INPUT_PACKED) is saturated to B bits,
+  and INPUT reads back the saturated value. The outputs are 16 bit for every B (section 1).
 - Double buffering: inputs can be written into the FILL buffer at any time. START (while idle)
   runs the network on FILL, makes it BUF and toggles FILL. The results go to the output buffer
   BUF and stay there until the second START after it. So the host can write vector n+1 while
