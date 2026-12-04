@@ -3,10 +3,10 @@
 -- | fixfold
 --
 -- > fixfold inspect MODEL.onnx      print the decoded graph
--- > fixfold check MODEL.onnx GOLDEN.txt [--frac F]
--- >                                    the quantized network (Gen.Quant.forward, no Clash)
+-- > fixfold check MODEL.onnx GOLDEN.txt [--frac F] [--bits B]
+-- >                                    the quantized network (Gen.Quant.forwardNet, no Clash)
 -- >                                    against a golden file (MLPs and CNNs; docs/formats.md)
--- > fixfold golden MODEL.onnx INPUTS.txt [--frac F] [--out FILE]
+-- > fixfold golden MODEL.onnx INPUTS.txt [--frac F] [--bits B] [--out FILE]
 -- >                                    a golden file of the reference model on the
 -- >                                    input vectors of another golden file
 -- > fixfold generate MODEL.onnx [--out DIR] [--frac F] [--in-beat N] [--pe P1,P2,..] [--simd S1,S2,..] [--name MODULE] [--top net|nncore] [--cycles L,T]
@@ -36,7 +36,7 @@ import Gen.C (cNameProblem, cTooLarge, renderC)
 import Gen.Clash
 import Gen.Qnet (renderQnet)
 import Gen.Golden (Golden (..), Report (..), checkGolden, parseGolden, renderGolden)
-import Gen.Quant (QConv (..), QLayer (..), QOp (..), netHashOps, qOpIn, quantizeNet)
+import Gen.Quant (Fmt (..), QConv (..), QLayer (..), QOp (..), fmtName, fmtProblem, inRange, netHashOps, q16, qOpIn, quantizeNet)
 import Onnx.Chain (actName, toNet)
 import Onnx.Model
 
@@ -44,10 +44,14 @@ usage :: String
 usage =
   unlines
     [ "usage: fixfold inspect MODEL.onnx"
-    , "       fixfold check MODEL.onnx GOLDEN.txt [--frac F]"
-    , "       fixfold golden MODEL.onnx INPUTS.txt [--frac F] [--out FILE]"
+    , "       fixfold check MODEL.onnx GOLDEN.txt [--frac F] [--bits B]"
+    , "       fixfold golden MODEL.onnx INPUTS.txt [--frac F] [--bits B] [--out FILE]"
     , "       fixfold generate MODEL.onnx [--out DIR] [--frac F] [--in-beat N] [--pe P1,P2,..] [--simd S1,S2,..] [--name MODULE] [--top net|nncore] [--golden FILE] [--qnet]"
     , "       fixfold c MODEL.onnx [--out DIR] [--frac F] [--name NAME]"
+    , ""
+    , "check, golden: --frac 8, --bits 16: values of B bits with F fractional bits, Q(B-F).F; the last"
+    , "          layer with multipliers saturates to 16 bits (docs/formats.md, section 1)."
+    , "          generate and c: 16 bits only for now"
     , ""
     , "generate: --out build/gen, --frac 8 (Q8.8), --in-beat 1 (input values per beat; a network that"
     , "          starts with an image: its channels, one pixel per beat),"
@@ -71,9 +75,8 @@ main = do
   args <- getArgs
   case args of
     ["inspect", path] -> readModel path >>= inspect
-    ["check", path, gold] -> check path gold 8
-    ["check", path, gold, "--frac", f] | Just n <- readMaybe f -> check path gold n
-    "golden" : path : inputs : opts -> either die' (golden path inputs) (goldArgs opts (8, Nothing))
+    "check" : path : gold : opts -> either die' (check path gold . fst) (goldArgs opts (q16 8, Nothing))
+    "golden" : path : inputs : opts -> either die' (golden path inputs) (goldArgs opts (q16 8, Nothing))
     "c" : path : opts -> either die' (genC path) (cArgs opts ("build/c", 8, "net"))
     "generate" : path : opts -> either die' (generate path) (genArgs opts (GenArgs "build/gen" (Opts 8 Nothing Nothing Nothing "Net" TopNet path Nothing Nothing) Nothing False))
     _ -> die' usage
@@ -88,6 +91,7 @@ genArgs args ga@(GenArgs out o gold qn) = case args of
   [] -> Right ga
   "--out" : d : rest -> genArgs rest (GenArgs d o gold qn)
   "--frac" : v : rest -> num v >>= \f -> next rest o {oFrac = f}
+  "--bits" : _ -> Left "--bits: generate makes 16-bit designs only for now (check and golden take --bits)"
   "--in-beat" : v : rest -> num v >>= \n -> next rest o {oInBeat = Just n}
   "--pe" : v : rest -> mapM num (splitOn ',' v) >>= \ps -> next rest o {oPe = Just ps}
   "--simd" : v : rest -> mapM num (splitOn ',' v) >>= \ss -> next rest o {oSimd = Just ss}
@@ -115,7 +119,7 @@ generate path (GenArgs out o0 gold qnet) = do
   goldTxt <- traverse readFile gold
   let result = do
         (ops, notes) <- toNet (mGraph m)
-        let q = quantizeNet (oFrac o0) ops
+        let q = quantizeNet (q16 (oFrac o0)) ops
         sts <- plan o0 q
         when (goldTxt /= Nothing && oTop o0 /= TopNNCore) $ Left "--golden needs --top nncore"
         let nIn = case q of op : _ -> qOpIn op; [] -> 0
@@ -162,7 +166,7 @@ generate path (GenArgs out o0 gold qnet) = do
       else pure (o0, goldOut0)
   mapM_ (putStrLn . ("note: " ++)) notes
   forM_ (numberStages sts) $ \(k, st) -> putStrLn (describeStage k st)
-  putStrLn ("Q" ++ show (16 - oFrac o) ++ "." ++ show (oFrac o) ++ ", network hash 0x" ++ showHex (netHashOps (oFrac o) q) ""
+  putStrLn ("Q" ++ show (16 - oFrac o) ++ "." ++ show (oFrac o) ++ ", network hash 0x" ++ showHex (netHashOps (q16 (oFrac o)) q) ""
             ++ ", throughput 1 vector / " ++ show (netThroughput o sts) ++ " cycles"
             ++ ", latency " ++ show (netLatency o sts) ++ " cycles" ++ (if isCnn sts then " (measured)" else ""))
   putStrLn ("wrote " ++ (out </> (oModule o ++ ".hs")) ++ (if oTop o == TopNNCore then ", " ++ (out </> "NNCore.hs") else "")
@@ -178,19 +182,16 @@ generate path (GenArgs out o0 gold qnet) = do
 
 -- | The importer and quantization against a golden file: hash, every output
 -- and the argmax of every vector, with the integer model of the hardware.
-check :: FilePath -> FilePath -> Int -> IO ()
-check path goldPath frac = do
+check :: FilePath -> FilePath -> Fmt -> IO ()
+check path goldPath fmt = do
   m <- readModel path
   txt <- readFile goldPath
   let result = do
         (ops, notes) <- toNet (mGraph m)
         g <- either (\e -> Left (goldPath ++ ": " ++ e)) Right (parseGolden txt)
-        let q = quantizeNet frac ops
-            nIn = case q of l : _ -> qOpIn l; [] -> 0
-        case [length x | (x, _, _) <- gVectors g, length x /= nIn] of
-          [] -> Right ()
-          n : _ -> Left (goldPath ++ ": a vector has " ++ show n ++ " inputs, the network " ++ show nIn)
-        Right (checkGolden frac q g, notes)
+        let q = quantizeNet fmt ops
+        checkInputs fmt goldPath q [x | (x, _, _) <- gVectors g]
+        Right (checkGolden fmt q g, notes)
   case result of
     Left err -> hPutStrLn stderr (path ++ ": " ++ err) >> exitFailure
     Right (r, notes) -> do
@@ -204,29 +205,40 @@ check path goldPath frac = do
       putStrLn (if ok then "PASS" else "FAIL")
       if ok then pure () else exitFailure
 
-goldArgs :: [String] -> (Int, Maybe FilePath) -> Either String (Int, Maybe FilePath)
-goldArgs opts (f, out) = case opts of
-  [] -> Right (f, out)
-  "--frac" : v : rest | Just n <- readMaybe v -> goldArgs rest (n, out)
-  "--out" : o : rest -> goldArgs rest (f, Just o)
+-- | Options of check and golden: the format (--frac, --bits) and --out.
+goldArgs :: [String] -> (Fmt, Maybe FilePath) -> Either String (Fmt, Maybe FilePath)
+goldArgs opts (fmt, out) = case opts of
+  [] -> maybe (Right (fmt, out)) Left (fmtProblem fmt)
+  "--frac" : v : rest | Just n <- readMaybe v -> goldArgs rest (fmt {fmtFrac = n}, out)
+  "--bits" : v : rest | Just n <- readMaybe v -> goldArgs rest (fmt {fmtBits = n}, out)
+  "--out" : o : rest -> goldArgs rest (fmt, Just o)
   a : _ -> Left ("unknown argument " ++ show a ++ "\n\n" ++ usage)
+
+-- | Every input vector has the network's length, every value is in the format's range.
+checkInputs :: Fmt -> FilePath -> [QOp] -> [[Int]] -> Either String ()
+checkInputs fmt file q xs = do
+  let nIn = case q of l : _ -> qOpIn l; [] -> 0
+  case [length x | x <- xs, length x /= nIn] of
+    [] -> Right ()
+    n : _ -> Left (file ++ ": a vector has " ++ show n ++ " inputs, the network " ++ show nIn)
+  case [(k, v) | (k, x) <- zip [1 :: Int ..] xs, v <- take 1 (filter (not . inRange fmt) x)] of
+    [] -> Right ()
+    (k, v) : _ -> Left (file ++ ": vector " ++ show k ++ " has the input " ++ show v ++ ", outside " ++ fmtName fmt
+                        ++ " (" ++ show (fmtBits fmt) ++ " bits)")
 
 -- | A golden file of the reference model ('Gen.Quant.forwardNet') on the
 -- input vectors of an existing golden file (stdout or --out).
-golden :: FilePath -> FilePath -> (Int, Maybe FilePath) -> IO ()
-golden path inPath (frac, out) = do
+golden :: FilePath -> FilePath -> (Fmt, Maybe FilePath) -> IO ()
+golden path inPath (fmt, out) = do
   m <- readModel path
   txt <- readFile inPath
   let result = do
         (ops, notes) <- toNet (mGraph m)
         g <- either (\e -> Left (inPath ++ ": " ++ e)) Right (parseGolden txt)
-        let q = quantizeNet frac ops
+        let q = quantizeNet fmt ops
             xs = [x | (x, _, _) <- gVectors g]
-            nIn = case q of l : _ -> qOpIn l; [] -> 0
-        case [length x | x <- xs, length x /= nIn] of
-          [] -> Right ()
-          n : _ -> Left (inPath ++ ": a vector has " ++ show n ++ " inputs, the network " ++ show nIn)
-        Right (renderGolden frac q xs, notes, q)
+        checkInputs fmt inPath q xs
+        Right (renderGolden fmt q xs, notes, q)
   case result of
     Left err -> hPutStrLn stderr (path ++ ": " ++ err) >> exitFailure
     Right (text, notes, q) -> do
@@ -278,6 +290,7 @@ cArgs opts (out, f, name) = case opts of
   [] -> Right (out, f, name)
   "--out" : d : rest -> cArgs rest (d, f, name)
   "--frac" : v : rest | Just n <- readMaybe v, n >= 0, n <= 16 -> cArgs rest (out, n, name)
+  "--bits" : _ -> Left "--bits: c writes 16-bit networks only for now (check and golden take --bits)"
   "--name" : v : rest
     | Just e <- cNameProblem v -> Left ("--name " ++ show v ++ ": " ++ e)
     | otherwise -> cArgs rest (out, f, v)
@@ -291,12 +304,12 @@ genC path (out, frac, name) = do
   case toNet (mGraph m) of
     Left err -> hPutStrLn stderr (path ++ ": " ++ err) >> exitFailure
     Right (ops, notes) -> do
-      let q = quantizeNet frac ops
+      let q = quantizeNet (q16 frac) ops
           files = renderC name (takeFileName path) frac q
       mapM_ (putStrLn . ("note: " ++)) notes
       forM_ (cTooLarge q) $ \e -> hPutStrLn stderr (path ++ ": " ++ e) >> exitFailure
       createDirectoryIfMissing True out
       forM_ files $ \(f, text) -> writeFile (out </> f) text
-      putStrLn ("Q" ++ show (16 - frac) ++ "." ++ show frac ++ ", network hash 0x" ++ showHex (netHashOps frac q) ""
+      putStrLn ("Q" ++ show (16 - frac) ++ "." ++ show frac ++ ", network hash 0x" ++ showHex (netHashOps (q16 frac) q) ""
                 ++ ", " ++ show (case q of o : _ -> qOpIn o; [] -> 0) ++ " inputs")
       putStrLn ("wrote " ++ intercalate ", " [out </> f | (f, _) <- files])

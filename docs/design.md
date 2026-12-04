@@ -208,12 +208,28 @@ At Q4.12 a fifth to a third of the logits saturate, and the outputs tie at the m
 (MLP) and 40 % (CNN) of the images. Q7.9 and Q6.10 lower the error per layer 3 to 5 times against
 Q8.8 without saturating, but Q8.8 already agrees with the float argmax on 99.95 % of the images.
 
+**Narrower values** (`--bits B`, so far in `fixfold check` and `golden` only). Q4.12's trouble
+is the range of the logits, not that of the hidden values, so with B < 16 the last layer
+saturates to 16 bits (docs/formats.md, section 1). Then 8 bits are enough for MNIST (reference
+model on the 10,000 test images; inputs rounded to the format):
+
+| Format | MLP | CNN |
+|---|---|---|
+| Q3.5 | 97.10 % | 98.32 % |
+| Q4.4 | 97.46 % | 98.87 % |
+| Q5.3 | 96.78 % | 98.45 % |
+
+A third of the MLP's weights (a sixth of the CNN's) round to 0 in Q4.4. Saturating the last
+layer to 8 bits as well would give 85.5 % (MLP) and 79.3 % (CNN): the logits tie at 7.94.
+
 ## Limits and next steps
 
 - Graphs must be chains: no branches, no residual Add, no concatenation.
 - Conv: square kernel, stride 1, same padding on all sides, no groups or dilation. MaxPool:
   kernel = stride, no padding.
-- One Q format for the whole network, 16-bit values; post-training quantization only.
+- One Q format for the whole network; post-training quantization only. Values narrower than
+  16 bits (`--bits`) in the reference model, golden files and `check` only, not yet in the
+  generated hardware or C.
 - The Avalon wrapper takes at most 1024 inputs (a wider register map would be an interface
   change); the C target has no such limit.
 - Window shift registers, not line buffers: fine for small images, not for whole camera frames.

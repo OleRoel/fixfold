@@ -41,7 +41,7 @@ import qualified Data.Vector.Unboxed as U
 import Numeric (showHex)
 
 import Gen.Golden (Golden (..), parseGolden, renderGolden)
-import Gen.Quant (QConv (..), QLayer (..), QOp (..), actTable, convOutH, convOutW, netHashOps, qOpIn)
+import Gen.Quant (QConv (..), QLayer (..), QOp (..), actTable, q16, convOutH, convOutW, netHashOps, qOpIn)
 import Onnx.Chain (Act (..), actName)
 
 data Opts = Opts
@@ -296,9 +296,9 @@ goldenCopy frac ops sts cycles txt
           nIn = case ops of op : _ -> qOpIn op; [] -> 0
       when (any ((/= nIn) . length) xs) $
         Left ("its input vectors do not have the network's " ++ show nIn ++ " inputs")
-      Right (unlines (map fix (lines (renderGolden frac ops xs))))
+      Right (unlines (map fix (lines (renderGolden (q16 frac) ops xs))))
   where
-    want = "0x" ++ showHex (netHashOps frac ops) ""
+    want = "0x" ++ showHex (netHashOps (q16 frac) ops) ""
     ls = lines txt
     fix l = case words l of
       ["cycles", _] -> "cycles " ++ show cycles
@@ -405,7 +405,7 @@ render o ops sts =
       ]
     romName :: Int -> String -> FilePath
     romName k what = oModule o ++ ".layer" ++ show k ++ "." ++ what
-    hash = netHashOps (oFrac o) ops
+    hash = netHashOps (q16 (oFrac o)) ops
     -- (plan: at least one stage, the last one dense)
     lastF = case reverse folds of
       f : _ -> f
@@ -432,7 +432,7 @@ render o ops sts =
         , "-- | " ++ actName a ++ " table (Gen.Quant.actTable, Blocks.Act.lutAct): 1024 entries over [-8, 8)."
         , tableName a ++ " :: Vec 1024 Value"
         , tableName a ++ " = $(listToVecTH ([" ++ intercalate ", " (map show (U.toList tb)) ++ "] :: [Value]))" ]
-      | a <- tableActs, Just tb <- [actTable (oFrac o) a] ]
+      | a <- tableActs, Just tb <- [actTable (q16 (oFrac o)) a] ]
     isLeaky a = case a of LeakyReLU _ -> True; _ -> False
     windowImports =
       [ n | (n, used) <- [ ("collect", or [fNf fd > 1 | SConv _ _ _ _ _ _ _ fd <- sts]), ("maxPool", or [True | SPool {} <- sts])
