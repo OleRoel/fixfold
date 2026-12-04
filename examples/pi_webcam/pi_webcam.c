@@ -6,13 +6,15 @@
  * classified by fixfold's MNIST CNN in 8 bits: the same image preparation (digit.c) and the same
  * generated network (net.c of `fixfold c --stream`) as examples/uno_camera on an Arduino Uno.
  *
- *   pi_webcam [-d DEVICE] [-s WxH] [-p] [-a] [-w FILE]    from the camera, until Ctrl-C
+ *   pi_webcam [-d DEVICE] [-s WxH] [-p] [-a] [-v FILE] [-w FILE]   from the camera, until Ctrl-C
  *   pi_webcam -r FILE [-s WxH] [-p]                       one recorded frame
  *
  *   -d  the camera (default /dev/video0)
  *   -s  the frame size asked for (default 640x480); the camera may pick another
  *   -p  print the network's 28x28 input with each result
  *   -a  print every frame (default: when the result changes)
+ *   -v  after every frame, the region the digit is looked for in (96x96 grey) as a PGM image
+ *       to FILE (written beside it and renamed: readers never see half a file)
  *   -w  write the next frame, raw YUYV, to FILE (and exit)
  *   -r  classify a frame written by -w (with the -s it was written at)
  *
@@ -41,6 +43,7 @@
 #define MIN_MARGIN ((int)(2.5 * (1 << NET_FRAC))) /* lead over the second best, as on the Uno */
 
 static volatile sig_atomic_t stop;
+static const char *view_path;
 static int show_input;
 
 static void on_signal(int sig)
@@ -72,6 +75,18 @@ static double now_us(void)
     return t.tv_sec * 1e6 + t.tv_nsec / 1e3;
 }
 
+/* frame_roi as a PGM image to view_path */
+static void write_view(void)
+{
+    char tmp[4096];
+    snprintf(tmp, sizeof tmp, "%s.tmp", view_path);
+    FILE *f = fopen(tmp, "wb");
+    if (!f) return;
+    fprintf(f, "P5\n%d %d\n255\n", DIGIT_ROI, DIGIT_ROI);
+    int ok = fwrite(frame_roi, 1, sizeof frame_roi, f) == sizeof frame_roi;
+    if (fclose(f) == 0 && ok) rename(tmp, view_path);
+}
+
 /* Classifies one frame and prints the result (always, or when it differs from the last one).
  * Returns the line's key: the digit, 10 + status, or -1. */
 static int report(const uint8_t *yuyv, int w, int h, int stride, int all, int last)
@@ -81,6 +96,7 @@ static int report(const uint8_t *yuyv, int w, int h, int stride, int all, int la
     double t0 = now_us();
     int st = frame_digit(yuyv, w, h, stride, out);
     double us = now_us() - t0;
+    if (view_path && st != -1) write_view();
     if (st != DIGIT_OK) {
         int key = 10 + st;
         if (all || key != last)
@@ -119,7 +135,7 @@ static int from_file(const char *path, int w, int h)
 
 static void usage(void)
 {
-    fprintf(stderr, "usage: pi_webcam [-d DEVICE] [-s WxH] [-p] [-a] [-w FILE]\n"
+    fprintf(stderr, "usage: pi_webcam [-d DEVICE] [-s WxH] [-p] [-a] [-v FILE] [-w FILE]\n"
                     "       pi_webcam -r FILE [-s WxH] [-p]\n");
     exit(2);
 }
@@ -128,12 +144,13 @@ int main(int argc, char **argv)
 {
     const char *dev = "/dev/video0", *record = NULL, *replay = NULL;
     int w = 640, h = 480, all = 0, c;
-    while ((c = getopt(argc, argv, "d:s:paw:r:")) != -1) {
+    while ((c = getopt(argc, argv, "d:s:pav:w:r:")) != -1) {
         switch (c) {
         case 'd': dev = optarg; break;
         case 's': if (sscanf(optarg, "%dx%d", &w, &h) != 2 || w <= 0 || h <= 0) usage(); break;
         case 'p': show_input = 1; break;
         case 'a': all = 1; break;
+        case 'v': view_path = optarg; break;
         case 'w': record = optarg; break;
         case 'r': replay = optarg; break;
         default: usage();
