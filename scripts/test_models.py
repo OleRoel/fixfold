@@ -13,7 +13,11 @@ Run in this repository's Python environment (pyproject.toml: torch, onnx, onnxru
       (checked here with onnxruntime on GOLDEN's inputs), bad_*.onnx must be rejected
   uv run python scripts/test_models.py check MODEL.onnx GOLDEN
       compare GOLDEN (from fixfold golden) with the numpy integer model below (bit-exact)
-      and with onnxruntime in float (argmax, largest difference)
+      and with onnxruntime in float (argmax, largest difference); the format (frac, bits)
+      from GOLDEN's header
+  uv run python scripts/test_models.py narrow INPUTS OUT BITS FRAC
+      INPUTS' vectors in the format Q(BITS-FRAC).FRAC (rounded, saturated), for golden files of
+      a narrower format
 
 The trained MNIST models are not made here: tests/models/ (see its README.md).
 """
@@ -22,7 +26,8 @@ import numpy as np
 import onnx
 from onnx import TensorProto, helper, numpy_helper
 
-F = 8
+F = 8   # fractional bits; check() takes them, and B, from the golden file
+B = 16  # value bits; the last layer with multipliers saturates to 16 bits
 
 # ---- random-weight models (torch) ----
 
@@ -95,6 +100,23 @@ def read_golden(path):
     ins = [list(map(int, l[1:])) for l in ls if l[0] == "in"]
     outs = [list(map(int, l[1:l.index("argmax")])) for l in ls if l[0] == "out"]
     return ins, outs
+
+def read_format(path):
+    """(frac, bits) of a golden file; bits 16 without a 'bits' line."""
+    hdr = dict(l.split()[:2] for l in open(path) if len(l.split()) >= 2 and l.split()[0] in ("frac", "bits"))
+    return int(hdr["frac"]), int(hdr.get("bits", 16))
+
+def narrow(src, out, bits, frac):
+    """The input vectors of src (any format) in Q(bits-frac).frac: round to nearest, saturate."""
+    f0, _ = read_format(src)
+    lo, hi = -2 ** (bits - 1), 2 ** (bits - 1) - 1
+    ins, outs = read_golden(src)
+    with open(out, "w") as fh:
+        fh.write(f"frac {frac}\nbits {bits}\nhash 0x0\ninputs {len(ins[0])}\noutputs {len(outs[0])}\n")
+        for x in ins:
+            v = np.clip(np.floor(np.array(x) * 2.0 ** (frac - f0) + 0.5), lo, hi).astype(np.int64)
+            fh.write("in " + " ".join(map(str, v)) + "\n")
+            fh.write("out " + " ".join(["0"] * len(outs[0])) + " argmax 0\n")
 
 # ---- operator variants of the 784-64-10 MLP (fixfold's importer) ----
 
@@ -245,14 +267,16 @@ def variants(src, golden, out_dir):
     print(f"variants: {len(vs)} graphs in {out_dir}, ok_* agree with {os.path.basename(src)} (onnxruntime)")
 
 # ---- independent integer model (numpy), the arithmetic of fixfold's reference model ----
-#   acc = (bias << F) + sum x * w (exact), result = saturate16 (acc >> F), then the activation;
+#   acc = (bias << F) + sum x * w (exact), result = saturateB (acc >> F), then the activation;
+#   the last layer with multipliers saturates to 16 bits instead of B;
 #   Sigmoid / Tanh by a 1024-entry table over [-8, 8), entry i = g(-8 + (i + 1/2) / 64)
 
 def to_fixed(x):
-    return np.clip(np.floor(x * 2.0 ** F + 0.5), -32768, 32767).astype(np.int64)
+    return np.clip(np.floor(x * 2.0 ** F + 0.5), -2 ** (B - 1), 2 ** (B - 1) - 1).astype(np.int64)
 
-def sat(x):
-    return np.clip(x, -32768, 32767)
+def sat(x, bits=None):
+    bits = bits or B
+    return np.clip(x, -2 ** (bits - 1), 2 ** (bits - 1) - 1)
 
 def table(g):
     return to_fixed(g(-8 + (np.arange(1024) + 0.5) / 64))
@@ -271,7 +295,9 @@ def int_forward(path, x):
             init[n.output[0]] = numpy_helper.to_array(n.attribute[0].t)
     shape = [d.dim_value for d in g.input[0].type.tensor_type.shape.dim][1:]
     v = x.reshape(shape).astype(np.int64)
-    for n in g.node:
+    last = max(i for i, n in enumerate(g.node) if n.op_type in ("Conv", "Gemm"))
+    for i, n in enumerate(g.node):
+        out_bits = 16 if i == last else B
         attrs = {a.name: helper.get_attribute_value(a) for a in n.attribute}
         op = n.op_type
         if op == "Constant":
@@ -288,7 +314,7 @@ def int_forward(path, x):
                 for xx in range(wo):
                     patch = vp[:, y:y + k, xx:xx + k]
                     acc = (b << F) + np.tensordot(w, patch, axes=3)
-                    out[:, y, xx] = sat(acc >> F)
+                    out[:, y, xx] = sat(acc >> F, out_bits)
             v = out
         elif op == "Relu":
             v = np.maximum(v, 0)
@@ -311,12 +337,18 @@ def int_forward(path, x):
         elif op == "Gemm":
             assert attrs.get("transB", 0) == 1 and attrs.get("alpha", 1.0) == 1.0 and attrs.get("beta", 1.0) == 1.0
             w = to_fixed(init[n.input[1]]); b = to_fixed(init[n.input[2]])
-            v = sat(((b << F) + w @ v.reshape(-1)) >> F)
+            v = sat(((b << F) + w @ v.reshape(-1)) >> F, out_bits)
         else:
             raise SystemExit("numpy model: unexpected op " + op)
     return v.reshape(-1)
 
+def normal(x):
+    """Not one of the saturation vectors (every input at the format's end)."""
+    return max(abs(v) for v in x) < min(1000, 2 ** (B - 1) - 1)
+
 def check(path, golden):
+    global F, B
+    F, B = read_format(golden)
     import onnxruntime as ort
     sess = ort.InferenceSession(path, providers=["CPUExecutionProvider"])
     shape = [1] + [d.dim_value for d in onnx.load(path).graph.input[0].type.tensor_type.shape.dim][1:]
@@ -328,12 +360,12 @@ def check(path, golden):
         exact += list(ref) == y
         xf = (np.array(x, dtype=np.float32) / 2 ** F).reshape(shape)
         yf = sess.run(None, {sess.get_inputs()[0].name: xf})[0].reshape(-1)
-        if max(abs(x_) for x_ in x) < 1000:  # not the saturation vectors
+        if normal(x):
             worst = max(worst, float(np.max(np.abs(yf - np.array(y) / 2 ** F))))
             argmax_same += int(np.argmax(yf)) == int(np.argmax(y))
-    n_small = sum(max(abs(v) for v in x) < 1000 for x in ins)
+    n_small = sum(normal(x) for x in ins)
     name = os.path.splitext(os.path.basename(path))[0]
-    print(f"{name}: numpy integer model {exact}/{len(ins)} bit-exact with {golden}; "
+    print(f"{name} (Q{B - F}.{F}): numpy integer model {exact}/{len(ins)} bit-exact with {golden}; "
           f"float (onnxruntime) on {n_small} normal vectors: argmax {argmax_same}/{n_small}, "
           f"largest difference {worst:.4f}")
     return exact == len(ins)
@@ -346,5 +378,7 @@ if __name__ == "__main__":
         variants(*args)
     elif cmd == "check" and len(args) == 2:
         sys.exit(0 if check(*args) else 1)
+    elif cmd == "narrow" and len(args) == 4:
+        narrow(args[0], args[1], int(args[2]), int(args[3]))
     else:
         sys.exit(__doc__)

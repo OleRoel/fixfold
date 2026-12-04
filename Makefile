@@ -49,7 +49,7 @@ CLASH_EXTS = BinaryLiterals ConstraintKinds DataKinds DeriveAnyClass DeriveGener
              TemplateHaskell TupleSections TypeApplications TypeFamilies TypeOperators
 GHC_CLASH = cd clash && cabal exec -v0 -- ghc -O1 -Wall $(addprefix -X,$(CLASH_EXTS))
 
-.PHONY: help build test example-vhdl generate gen-vhdl measure measure-avalon golden golden-avalon colour-test c-test c-install-test check-core check-model ref-check inspect inspect-all clean
+.PHONY: help build test example-vhdl generate gen-vhdl measure measure-avalon golden golden-avalon colour-test c-test c-install-test check-core check-model ref-check ref-check-bits inspect inspect-all clean
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | sort | awk 'BEGIN {FS = ":.*?## "}; {printf "\033[36m%-30s\033[0m %s\n", $$1, $$2}'
@@ -151,6 +151,21 @@ REF_MODELS = $(foreach m,$(TM_RANDOM),$(TM_DIR)/$(m).onnx:$(TM_DIR)/golden_$(m).
 ref-check: build $(addprefix $(TM_DIR)/golden_,$(addsuffix .txt,$(TM_RANDOM))) $(CNN_GOLDEN) ## Every test model's golden file against the independent numpy integer model (and onnxruntime in float)
 	@for e in $(REF_MODELS); do $(PY) scripts/test_models.py check $${e%%:*} $${e#*:} || exit 1; done
 	@echo "ref-check: PASS"
+
+# Narrower formats (fixfold check/golden --bits B --frac F): per model and BITS:FRAC, the golden file's
+# inputs narrowed to the format, the reference model's golden file on them (always made anew, into
+# build/bits), then the numpy integer model against it. Q4.4 and Q5.3 saturate inside the networks.
+REF_FORMATS = 8:4 8:3 12:6
+
+ref-check-bits: build $(addprefix $(TM_DIR)/golden_,$(addsuffix .txt,$(TM_RANDOM))) $(CNN_GOLDEN) ## ref-check in the formats REF_FORMATS (BITS:FRAC; --bits, docs/formats.md)
+	@mkdir -p build/bits
+	@for e in $(REF_MODELS); do m=$${e%%:*}; g=$${e#*:}; n=$$(basename $$m .onnx); \
+	  for q in $(REF_FORMATS); do b=$${q%%:*}; f=$${q#*:}; \
+	    $(PY) scripts/test_models.py narrow $$g build/bits/in_$${n}_$$b-$$f.txt $$b $$f || exit 1; \
+	    $(RUN) golden $$m build/bits/in_$${n}_$$b-$$f.txt --bits $$b --frac $$f --out build/bits/golden_$${n}_$$b-$$f.txt 2>/dev/null || exit 1; \
+	    $(PY) scripts/test_models.py check $$m build/bits/golden_$${n}_$$b-$$f.txt || exit 1; \
+	  done; done
+	@echo "ref-check-bits: PASS"
 
 # ---- Colour input and Conv padding (docs/design.md, "Convolutions") ----
 # Each run is model:simd ("-" = default folds).

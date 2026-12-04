@@ -9,27 +9,36 @@ this page; the code that implements each part is named in its section.
 
 ## 1. Numbers and arithmetic
 
-Every value (input, weight, bias, activation, output) is a signed 16-bit integer with `f`
-fractional bits, Q(16-f).f; the default is `f = 8` (Q8.8, `--frac F` changes it). The reference is
-`Gen.Quant` (`forwardNet`); the hardware (`clash/src/Blocks/Fixed.hs`, `Act.hs`, `Window.hs`) and
-the C target (`c/fixfold_ops.h`) compute the same integers, bit for bit.
+Every value (input, weight, bias, activation) is a signed `B`-bit integer with `f` fractional
+bits, Q(B-f).f; the default is `B = 16`, `f = 8` (Q8.8; `--frac F` changes f, `--bits B` changes
+B, 2 <= B <= 16, 0 <= f <= B). The outputs of the network are 16 bit for every B (below). The
+reference is `Gen.Quant` (`forwardNet`); the hardware (`clash/src/Blocks/Fixed.hs`, `Act.hs`,
+`Window.hs`) and the C target (`c/fixfold_ops.h`) compute the same integers, bit for bit.
+`fixfold check` and `golden` take `--bits`; `generate` and `c` make 16-bit networks only, so far.
+
+`sat_B(v) = clamp(v, -2^(B-1), 2^(B-1) - 1)`, for B = 16 `clamp(v, -32768, 32767)`.
 
 **Quantization** of a float `x` (weights and biases, at generation time):
-`clamp(floor(x * 2^f + 0.5), -32768, 32767)`.
+`sat_B(floor(x * 2^f + 0.5))`. The inputs must be in the B-bit range (`check` and `golden` refuse
+others).
 
 **A dense layer or a convolution**, per output:
 
 ```
 acc    = (bias << f) + sum_i x[i] * w[i]     exact (hardware: 48 bit, enough for 65,536
                                              inputs per output; C: int64)
-result = clamp(acc >> f, -32768, 32767)      arithmetic shift: rounds towards minus infinity
+result = sat_B(acc >> f)                     arithmetic shift: rounds towards minus infinity
 result = activation(result)
 ```
+
+The last dense layer or convolution of the network saturates with `sat_16` instead of `sat_B`, so
+its outputs keep the range an argmax needs: with B = 8 the outputs of an MNIST network reach
+40 in real terms, far outside Q4.4's [-8, 8). For B = 16 the two are the same.
 
 The sum is exact, so its order does not matter. A convolution is the same per output pixel and
 channel, over its k x k x C window; padding (even, `pads = [p, p, p, p]`) adds zeros.
 
-**Activations** (on the 16-bit result):
+**Activations** (on the result):
 
 | ONNX | Integer function |
 |---|---|
@@ -41,8 +50,9 @@ channel, over its k x k x C window; padding (even, `pads = [p, p, p, p]`) adds z
 Table activations: 1024 entries over the inputs [-8, 8) in steps of 1/64. Entry `i` is the
 quantized value of the function at the middle of its interval, `g(-8 + (i + 1/2) / 64)`. The index
 of a raw input `r`: `o = clamp(r + 8 * 2^f, 0, 16 * 2^f - 1)`, then `i = o >> (f - 6)` for
-`f >= 6`, `i = o << (6 - f)` otherwise. Every implementation uses these integers (the generator
-writes the table where a target needs it), not its own `exp`.
+`f >= 6`, `i = o << (6 - f)` otherwise. The entries are quantized as weights are (with `sat_B`).
+Every implementation uses these integers (the generator writes the table where a target needs
+it), not its own `exp`.
 
 **MaxPool**: kernel k x k, stride k, no padding; rows and columns that do not fill a window are
 dropped (floor). **Argmax** (the class): the first index of the maximal output.
@@ -57,7 +67,9 @@ integers. Every golden file, generated design and generated C file carries it, a
 where it can.
 
 FNV-1a (32 bit: offset basis 2166136261, prime 16777619) over a list of words; each word adds
-its low 16 bits, low byte first. The words: `f`, then per operator in graph order
+its low 16 bits, low byte first. The words: the format, then per operator in graph order. The
+format is `f` for B = 16 (so 16-bit hashes are those from before B existed), `0x8F00 + B, f`
+otherwise; then
 
 | Operator | Words |
 |---|---|
@@ -89,17 +101,20 @@ in ...
 out ...
 ```
 
-- Header: `frac`, `hash` (the network hash, hex), `inputs`, `outputs` are required. `vectors`,
-  `lanes`, `cycles` are informational; a reader ignores header keys it does not know.
-- Then per vector an `in` line (raw integers, input order of section 1) and an `out` line (raw
-  outputs and the argmax).
+- Header: `frac`, `hash` (the network hash, hex), `inputs`, `outputs` are required. `bits` is
+  B (section 1), written only when it is not 16, and 16 when missing. `vectors`, `lanes`, `cycles`
+  are informational; a reader ignores header keys it does not know (a reader that knows no `bits`
+  sees another hash than its own network's).
+- Then per vector an `in` line (raw B-bit integers, input order of section 1) and an `out` line
+  (raw 16-bit outputs and the argmax).
 - `lanes` and `cycles` are 0 in a plain golden file. A golden file written next to an Avalon
   design (`generate --top nncore --golden FILE`) sets `cycles` to the CYCLES register the core
   reports per inference and `lanes` to the MACs of its widest layer (at most 255), so a host
   can check those too.
 - Write one: `fixfold golden MODEL.onnx INPUTS --out FILE` takes the `in` lines of any
   golden file as inputs and computes the outputs with the reference model. Check a model against
-  one: `fixfold check MODEL.onnx GOLDEN`. Implementation: `Gen.Golden`.
+  one: `fixfold check MODEL.onnx GOLDEN`. Both take `--frac F` and `--bits B`. Implementation:
+  `Gen.Golden`.
 
 ## 4. ROM files of a generated design
 

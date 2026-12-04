@@ -37,7 +37,7 @@ import Language.Haskell.TH.Syntax (addDependentFile, lift, makeRelativeToProject
 import Numeric (showHex)
 import qualified Data.Vector.Unboxed as U
 
-import Gen.Quant (QConv (..), QLayer (..), QOp (..), actTable, convOutH, convOutW, netHashOps, qOpIn, qOpOut)
+import Gen.Quant (QConv (..), QLayer (..), QOp (..), actTable, q16, convOutH, convOutW, netHashOps, qOpIn, qOpOut)
 import Onnx.Chain (Act (..), actName)
 
 -- | The hand-written operators, written next to NAME.c.
@@ -150,7 +150,7 @@ renderC name sourceName frac ops = [(name ++ ".h", header), (name ++ ".c", body)
     -- ASCII only in the comments: the files are written in the locale's encoding
     source = map (\c -> if isAscii c && isPrint c then c else '?') sourceName
     up = map toUpper name
-    hash = "0x" ++ showHex (netHashOps frac ops) ""
+    hash = "0x" ++ showHex (netHashOps (q16 frac) ops) ""
     nIn = case ops of o : _ -> qOpIn o; [] -> 0
     nOut = case reverse ops of o : _ -> qOpOut o; [] -> 0
     macs = sum (map opMacs ops)
@@ -232,7 +232,7 @@ renderC name sourceName frac ops = [(name ++ ".h", header), (name ++ ".c", body)
         concat
           [ ["static const int16_t " ++ tableName a ++ "[" ++ show (U.length t) ++ "] = {"] ++ wrap 4 (U.toList t) ++ ["};"]
           | a <- tableActs
-          , Just t <- [actTable frac a]
+          , Just t <- [actTable (q16 frac) a]
           ]
     tableName a = name ++ "_" ++ actName a
 

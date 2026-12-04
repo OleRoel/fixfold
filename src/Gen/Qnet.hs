@@ -29,7 +29,7 @@ module Gen.Qnet (renderQnet) where
 import Numeric (showHex)
 import qualified Data.Vector.Unboxed as U
 
-import Gen.Quant (QConv (..), QLayer (..), QOp (..), actTable, netHashOps)
+import Gen.Quant (QConv (..), QLayer (..), QOp (..), actTable, netHashOps, q16)
 import Onnx.Chain (Act (..))
 
 renderQnet :: Int -> Int -> [QOp] -> String
@@ -38,11 +38,11 @@ renderQnet frac lanes ops =
     [ "qnet " ++ (if padded then "4" else if not (null tableActs) then "3" else if cnn then "2" else "1")
     , "# written by fixfold (Gen.Qnet), Q" ++ show (16 - frac) ++ "." ++ show frac
     , "frac " ++ show frac
-    , "hash 0x" ++ showHex (netHashOps frac ops) ""
+    , "hash 0x" ++ showHex (netHashOps (q16 frac) ops) ""
     , "lanes " ++ show lanes
     , "layers " ++ show (length [() | op <- ops, isMac op])
     ]
-      ++ concat [[unwords ["table", act a, show (U.length tb)], row tb] | a <- tableActs, Just tb <- [actTable frac a]]
+      ++ concat [[unwords ["table", act a, show (U.length tb)], row tb] | a <- tableActs, Just tb <- [actTable (q16 frac) a]]
       ++ concatMap opLines ops
   where
     acts = concatMap opActs ops
