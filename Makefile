@@ -190,14 +190,20 @@ C_DIR    = build/c
 C_MODELS = $(foreach m,c1 c2 l18 l32,$(m):$(TM_DIR)/$(m).onnx:$(TM_DIR)/golden_$(m).txt) \
            cnn:$(CNN_ONNX):$(CNN_GOLDEN) \
            mlp:$(MLP_ONNX):$(MLP_GOLDEN) \
-           $(foreach m,leaky3 sigmoid tanh,$(m):$(TM_DIR)/$(m).onnx:$(TM_DIR)/golden_$(m).txt)
+           $(foreach m,leaky3 sigmoid tanh,$(m):$(TM_DIR)/$(m).onnx:$(TM_DIR)/golden_$(m).txt) \
+           $(C_MODELS_BITS)
+# narrower formats: golden files of ref-check-bits (Q4.4: the MNIST networks, padding and crop,
+# LeakyReLU and a table; Q5.3: a CNN)
+C_MODELS_BITS = $(foreach m,mnist_mlp mnist_cnn c2 leaky3 sigmoid,$(m)_q44:$(call tm_onnx,$(m)):build/bits/golden_$(m)_8-4.txt) \
+                l18_q53:$(TM_DIR)/l18.onnx:build/bits/golden_l18_8-3.txt
+tm_onnx = $(if $(filter mnist_%,$(1)),$(MODELS_DIR)/$(1).onnx,$(TM_DIR)/$(1).onnx)
 CC       ?= cc
 CROSS_CC ?= $(firstword $(shell command -v aarch64-none-linux-gnu-gcc aarch64-linux-gnu-gcc 2>/dev/null))
 QEMU     ?= $(firstword $(shell command -v qemu-aarch64-static qemu-aarch64 2>/dev/null))
 # the C++ check (net.h from C++) only if make's CXX (default g++) exists
 CXX_FOUND = $(shell command -v $(firstword $(CXX)) 2>/dev/null)
 
-c-test: build ref-check ## Generated C (fixfold c) against golden files, native, from C++ (CXX) and aarch64 under QEMU (CROSS_CC, QEMU)
+c-test: build ref-check ref-check-bits ## Generated C (fixfold c) against golden files, native, from C++ (CXX) and aarch64 under QEMU (CROSS_CC, QEMU)
 	@if [ -n "$(CROSS_CC)" ] && [ -n "$(QEMU)" ]; then echo "aarch64: $(CROSS_CC) under $(QEMU)"; \
 	else echo "aarch64: SKIPPED (CROSS_CC='$(CROSS_CC)' QEMU='$(QEMU)': set both to test on aarch64)"; fi
 	@if [ -n "$(CXX_FOUND)" ]; then echo "c++: $(CXX)"; else echo "c++: SKIPPED (CXX='$(CXX)' not found)"; fi

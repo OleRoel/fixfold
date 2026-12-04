@@ -3,7 +3,8 @@
 # SPDX-License-Identifier: Apache-2.0 WITH AdditionRef-fixfold-output-exception
 # run.sh NAME MODEL.onnx GOLDEN.txt OUTDIR - one model of `make c-test`:
 #
-#   fixfold c MODEL.onnx --out OUTDIR/NAME           net.c, net.h, fixfold_ops.h (Gen.C)
+#   fixfold c MODEL.onnx --out OUTDIR/NAME           net.c, net.h, fixfold_ops.h (Gen.C), in the
+#                                                    format of GOLDEN.txt (its frac and bits lines)
 #   CC -Werror ... check.c net.c, run on GOLDEN.txt       native
 #   CXX link.cpp + net.o (CC), first vector of GOLDEN.txt  C++ (net.h's extern "C"), if CXX is found
 #   CROSS_CC -static ..., run under QEMU on GOLDEN.txt    aarch64 (the Raspberry Pi), if both exist
@@ -17,7 +18,9 @@ here=$(dirname "$0")
 flags="-O2 -std=c11 -Wall -Wextra -Wpedantic -Werror"
 mkdir -p "$out"
 
-$RUN c "$model" --out "$out" > "$out.log" 2>&1 || { cat "$out.log"; exit 1; }
+frac=$(awk '$1 == "frac" { print $2; exit }' "$golden")
+bits=$(awk '$1 == "bits" { print $2; exit }' "$golden")
+$RUN c "$model" --out "$out" --frac "${frac:-8}" --bits "${bits:-16}" > "$out.log" 2>&1 || { cat "$out.log"; exit 1; }
 status=0
 
 # result TARGET COMMAND...: one line with the checker's output; a failed run without output gives

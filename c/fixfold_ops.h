@@ -16,8 +16,11 @@
  * Arithmetic as fixfold's reference model (Gen.Quant.forwardNet), bit-exact:
  *
  *   acc    = (bias << frac) + sum x * w     int64, exact (the biases come shifted)
- *   result = saturate16 (acc >> frac)       arithmetic shift (static assertion below)
+ *   result = saturateB (acc >> frac)        arithmetic shift (static assertion below)
  *   result = activation (result)            linear, ReLU, LeakyReLU (>> k), or a table
+ *
+ * B (bits) is the network's value width, 2 .. 16; the generated NAME.c passes 16 for its last
+ * layer with multipliers (the outputs). The values are stored in int16_t for every B.
  *
  * The accumulation is exact, so the order of the sum is free; fixfold_conv2d uses that to apply each
  * weight to a whole output row, a loop compilers vectorise. With gcc, clang and MSVC every function
@@ -67,11 +70,12 @@ _Static_assert((-1 >> 1) == -1 && ((int64_t)-1 >> 1) == -1, "needs an arithmetic
  * (Sigmoid, Tanh: Gen.Quant.actTable). */
 enum { FIXFOLD_LINEAR, FIXFOLD_RELU, FIXFOLD_LEAKY, FIXFOLD_TABLE };
 
-/* saturate16 (acc >> frac) */
-FIXFOLD_INLINE int16_t fixfold_sat(int64_t acc, int frac)
+/* saturateB (acc >> frac): to [-2^(bits-1), 2^(bits-1) - 1], bits = 2 .. 16 */
+FIXFOLD_INLINE int16_t fixfold_sat(int64_t acc, int frac, int bits)
 {
+    const int64_t hi = ((int64_t)1 << (bits - 1)) - 1, lo = -hi - 1;
     int64_t s = acc >> frac;
-    return (int16_t)(s > 32767 ? 32767 : s < -32768 ? -32768 : s);
+    return (int16_t)(s > hi ? hi : s < lo ? lo : s);
 }
 
 /* Table entry of v (Gen.Quant.actIndex): v clamped to [-8, 8), then (v + 8) in steps of 1/64. */
@@ -93,24 +97,24 @@ FIXFOLD_INLINE int16_t fixfold_act(int16_t v, int frac, int act, int leak, const
     }
 }
 
-/* Dense: x[I] -> y[O], w[O][I], b[O]. */
+/* Dense: x[I] -> y[O], w[O][I], b[O]; results saturated to bits. */
 FIXFOLD_INLINE void fixfold_dense(const int16_t *FIXFOLD_RESTRICT x, int16_t *FIXFOLD_RESTRICT y, const int16_t *FIXFOLD_RESTRICT w,
-                        const int64_t *FIXFOLD_RESTRICT b, int I, int O, int frac, int act, int leak,
+                        const int64_t *FIXFOLD_RESTRICT b, int I, int O, int frac, int bits, int act, int leak,
                         const int16_t *table)
 {
     for (int o = 0; o < O; o++) {
         int64_t acc = b[o];
         for (int i = 0; i < I; i++) acc += (int32_t)x[i] * w[o * I + i];
-        y[o] = fixfold_act(fixfold_sat(acc, frac), frac, act, leak, table);
+        y[o] = fixfold_act(fixfold_sat(acc, frac, bits), frac, act, leak, table);
     }
 }
 
 /* Convolution, stride 1, zero padding P on every side: x[C][H][W] -> y[O][Ho][Wo] with
- * Ho = H + 2P - K + 1 (Wo alike), w[O][C][K][K], b[O].
+ * Ho = H + 2P - K + 1 (Wo alike), w[O][C][K][K], b[O]; results saturated to bits.
  * Scratch: pad holds C * (H + 2P) * (W + 2P) values (unused if P == 0), acc Wo values. */
 FIXFOLD_INLINE void fixfold_conv2d(const int16_t *FIXFOLD_RESTRICT x, int16_t *FIXFOLD_RESTRICT y, const int16_t *FIXFOLD_RESTRICT w,
                          const int64_t *FIXFOLD_RESTRICT b, int C, int H, int W, int O, int K, int P, int frac,
-                         int act, int leak, const int16_t *table, int16_t *FIXFOLD_RESTRICT pad,
+                         int bits, int act, int leak, const int16_t *table, int16_t *FIXFOLD_RESTRICT pad,
                          int64_t *FIXFOLD_RESTRICT acc)
 {
     const int Hp = H + 2 * P, Wp = W + 2 * P, Ho = Hp - K + 1, Wo = Wp - K + 1;
@@ -134,7 +138,7 @@ FIXFOLD_INLINE void fixfold_conv2d(const int16_t *FIXFOLD_RESTRICT x, int16_t *F
                     }
                 }
             int16_t *yr = &y[(o * Ho + oy) * Wo];
-            for (int ox = 0; ox < Wo; ox++) yr[ox] = fixfold_act(fixfold_sat(acc[ox], frac), frac, act, leak, table);
+            for (int ox = 0; ox < Wo; ox++) yr[ox] = fixfold_act(fixfold_sat(acc[ox], frac, bits), frac, act, leak, table);
         }
 }
 

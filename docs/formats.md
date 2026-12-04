@@ -14,7 +14,7 @@ bits, Q(B-f).f; the default is `B = 16`, `f = 8` (Q8.8; `--frac F` changes f, `-
 B, 2 <= B <= 16, 0 <= f <= B). The outputs of the network are 16 bit for every B (below). The
 reference is `Gen.Quant` (`forwardNet`); the hardware (`clash/src/Blocks/Fixed.hs`, `Act.hs`,
 `Window.hs`) and the C target (`c/fixfold_ops.h`) compute the same integers, bit for bit.
-`fixfold check` and `golden` take `--bits`; `generate` and `c` make 16-bit networks only, so far.
+`fixfold check`, `golden` and `c` take `--bits`; `generate` makes 16-bit designs only, so far.
 
 `sat_B(v) = clamp(v, -2^(B-1), 2^(B-1) - 1)`, for B = 16 `clamp(v, -32768, 32767)`.
 

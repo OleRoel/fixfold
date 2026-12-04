@@ -8,7 +8,7 @@
 -- from the same 'QOp's, bit-exact with 'Gen.Quant.forwardNet' and so with
 -- the FPGA core. Three files (C11, no dependencies but the C library):
 --
--- > NAME.h               NAME_INPUTS, NAME_OUTPUTS, NAME_FRAC, NAME_HASH, and
+-- > NAME.h               NAME_INPUTS, NAME_OUTPUTS, NAME_FRAC, NAME_BITS, NAME_HASH, and
 -- >                      void NAME_forward (const int16_t *in, int16_t *out);  raw Q values, ONNX order
 -- >                      int  NAME_argmax (const int16_t *out);                first maximum, as the core
 -- >                      (an @extern "C"@ block, so C++ can call it too)
@@ -37,7 +37,7 @@ import Language.Haskell.TH.Syntax (addDependentFile, lift, makeRelativeToProject
 import Numeric (showHex)
 import qualified Data.Vector.Unboxed as U
 
-import Gen.Quant (QConv (..), QLayer (..), QOp (..), actTable, q16, convOutH, convOutW, netHashOps, qOpIn, qOpOut)
+import Gen.Quant (Fmt (..), QConv (..), QLayer (..), QOp (..), actTable, convOutH, convOutW, fmtName, netHashOps, qOpIn, qOpOut)
 import Onnx.Chain (Act (..), actName)
 
 -- | The hand-written operators, written next to NAME.c.
@@ -143,18 +143,22 @@ opsHashC = "0x" ++ showHex (foldl' step 2166136261 opsHeader :: Word32) "u"
     step h ch = (h `xor` fromIntegral (ord ch)) * 16777619
 
 -- | NAME.h, NAME.c and 'opsFile' for a network (@source@: the model's file
--- name, for the comments).
-renderC :: String -> String -> Int -> [QOp] -> [(FilePath, String)]
-renderC name sourceName frac ops = [(name ++ ".h", header), (name ++ ".c", body), (opsFile, opsWritten)]
+-- name, for the comments). Values of the format's B bits, stored in int16_t;
+-- the last operator with multipliers saturates to 16 bits ('Gen.Quant.forwardNet').
+renderC :: String -> String -> Fmt -> [QOp] -> [(FilePath, String)]
+renderC name sourceName fmt@(Fmt bits frac) ops = [(name ++ ".h", header), (name ++ ".c", body), (opsFile, opsWritten)]
   where
     -- ASCII only in the comments: the files are written in the locale's encoding
     source = map (\c -> if isAscii c && isPrint c then c else '?') sourceName
     up = map toUpper name
-    hash = "0x" ++ showHex (netHashOps (q16 frac) ops) ""
+    hash = "0x" ++ showHex (netHashOps fmt ops) ""
     nIn = case ops of o : _ -> qOpIn o; [] -> 0
     nOut = case reverse ops of o : _ -> qOpOut o; [] -> 0
     macs = sum (map opMacs ops)
-    qfmt = "Q" ++ show (16 - frac) ++ "." ++ show frac
+    qfmt = fmtName fmt
+    -- the outputs: 16 bits, for every B
+    outFmt = if bits == 16 then qfmt else fmtName (Fmt 16 frac)
+    lastMac = last ((-1) : [k | (k, op) <- numbered, case op of QPool {} -> False; _ -> True])
     tableActs = [a | a <- [Sigmoid, Tanh], a `elem` concatMap opActs ops]
     opActs (QDense l) = [qAct l]
     opActs (QConvOp c) = [qcAct c]
@@ -173,14 +177,18 @@ renderC name sourceName frac ops = [(name ++ ".h", header), (name ++ ".c", body)
         , " * " ++ outputNotice
         , " *"
         , " * The quantized network, " ++ qfmt ++ ", bit-exact with fixfold's reference model"
-        , " * (Gen.Quant.forwardNet) and its FPGA core, " ++ show macs ++ " MACs per vector:"
+        , " * (Gen.Quant.forwardNet)" ++ (if bits == 16 then " and its FPGA core" else "") ++ ", " ++ show macs ++ " MACs per vector:"
         , " *"
         ]
           ++ [" *   " ++ describe op | op <- ops]
           ++ [ " *"
              , " * " ++ name ++ "_forward: " ++ show nIn ++ " raw " ++ qfmt ++ " inputs in ONNX's order (an image"
-             , " * channel-major: all of channel 0, then channel 1, ...) -> " ++ show nOut ++ " raw outputs; in and"
-             , " * out must not overlap. It uses static buffers: one call at a time. Build " ++ name ++ ".c as C,"
+             , " * channel-major: all of channel 0, then channel 1, ...) -> " ++ show nOut ++ " raw " ++ outFmt ++ " outputs;"
+             ]
+          ++ [ " * the values are " ++ show bits ++ " bit wide, in int16_t (inputs must be in that range), the outputs"
+             | bits /= 16 ]
+          ++ [ " * 16 bit, as the last layer saturates to 16 bits." | bits /= 16 ]
+          ++ [ " * In and out must not overlap. It uses static buffers: one call at a time. Build " ++ name ++ ".c as C,"
              , " * with " ++ opsFile ++ " (the operators) in the same directory."
              , " */"
              , "#ifndef " ++ up ++ "_H"
@@ -195,6 +203,7 @@ renderC name sourceName frac ops = [(name ++ ".h", header), (name ++ ".c", body)
              , "#define " ++ up ++ "_INPUTS " ++ show nIn
              , "#define " ++ up ++ "_OUTPUTS " ++ show nOut
              , "#define " ++ up ++ "_FRAC " ++ show frac
+             , "#define " ++ up ++ "_BITS " ++ show bits ++ " /* value width; the outputs are 16 bit */"
              , "#define " ++ up ++ "_HASH " ++ hash ++ "u /* fixfold's network hash, as in golden.txt */"
              , ""
              , "void " ++ name ++ "_forward(const int16_t *in, int16_t *out);"
@@ -232,7 +241,7 @@ renderC name sourceName frac ops = [(name ++ ".h", header), (name ++ ".c", body)
         concat
           [ ["static const int16_t " ++ tableName a ++ "[" ++ show (U.length t) ++ "] = {"] ++ wrap 4 (U.toList t) ++ ["};"]
           | a <- tableActs
-          , Just t <- [actTable (q16 frac) a]
+          , Just t <- [actTable fmt a]
           ]
     tableName a = name ++ "_" ++ actName a
 
@@ -267,12 +276,13 @@ renderC name sourceName frac ops = [(name ++ ".h", header), (name ++ ".c", body)
     -- one fixfold_* call per operator, from x to y
     call k op x y = case op of
       QDense (QLayer i o a _ _) ->
-        "fixfold_dense(" ++ args [x, y, "&" ++ wName k ++ "[0][0]", bName k, show i, show o, fracM, actArgs a] ++ ");"
+        "fixfold_dense(" ++ args [x, y, "&" ++ wName k ++ "[0][0]", bName k, show i, show o, fracM, bitsArg, actArgs a] ++ ");"
       QConvOp (QConv c h w o kk p a _ _) ->
-        "fixfold_conv2d(" ++ args [x, y, "&" ++ wName k ++ "[0][0][0][0]", bName k, show c, show h, show w, show o, show kk, show p, fracM, actArgs a, if p > 0 then padName else "0", accName] ++ ");"
+        "fixfold_conv2d(" ++ args [x, y, "&" ++ wName k ++ "[0][0][0][0]", bName k, show c, show h, show w, show o, show kk, show p, fracM, bitsArg, actArgs a, if p > 0 then padName else "0", accName] ++ ");"
       QPool c h w kk -> "fixfold_maxpool(" ++ args [x, y, show c, show h, show w, show kk] ++ ");"
       where
         args = intercalate ", "
+        bitsArg = if k == lastMac then "16" else up ++ "_BITS"
     fracM = up ++ "_FRAC"
     padName = name ++ "_pad"
     accName = name ++ "_acc"
