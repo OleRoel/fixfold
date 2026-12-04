@@ -12,7 +12,11 @@ camera's region (what the network looks at) and the last result, to aim the came
 phone shows it, skip the camera's delay, then take FRAMES results of pi_webcam.
 
     python3 examples/pi_webcam/phone_bench.py [--mnist CSV] [--n N] [--plain]
-    python3 examples/pi_webcam/phone_bench.py --camera /dev/video0 [--results FILE] ...
+    python3 examples/pi_webcam/phone_bench.py --camera /dev/video0 [--zoom F] [--results FILE] ...
+
+The region must show nothing but the white screen (or paper) and the digit: a dark room or hand
+in it spoils the levels. --zoom 2 makes it 192x192 camera pixels, which a phone fills from about
+20 cm; /view warns while the region's edge is not white.
 
 Digits: the MNIST images of the golden file (default build/cnn_golden.txt; the expected digit is
 the CNN's on the original image), or of an MNIST CSV (label, 784 pixels per line; --mnist).
@@ -25,7 +29,7 @@ API:
     POST /api/shown {"id": N}       the phone has image N on screen
     POST /api/next                  the next digit of the list (without a run)
     POST /api/align                 back to the alignment pattern
-    POST /api/start                 a measuring run (with --camera)
+    POST /api/start                 a measuring run (with --camera);  POST /api/stop   ends it
     GET  /api/state                 {"mode", "current", "shown", "run", "last", "camera"}
     GET  /view.png                  the region pi_webcam saw last (with --camera)
     GET  /qr.png                    the phone's address as a QR code (also printed at the start)
@@ -91,6 +95,15 @@ def png_gray(w, h, data):
 
     return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 0, 0, 0, 0))
             + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
+
+
+def edge_check(pgm):
+    """The share of the region's edge (6 pixels wide) darker than 3/4 of its bright parts: a
+    phone screen or paper that fills the region gives about 0."""
+    w, h, px = pgm
+    bright = sorted(px)[int(0.9 * len(px))]
+    edge = [px[y * w + x] for y in range(h) for x in range(w) if min(x, y, w - 1 - x, h - 1 - y) < 6]
+    return sum(v < 0.75 * bright for v in edge) / len(edge)
 
 
 def read_pgm(path):
@@ -304,6 +317,7 @@ class Bench:
         self.run = "idle"        # idle, running N/M, done: ...
         self.running = False
         self.url = ""
+        self.stop = False
 
     def set_item(self, item):
         with self.cond:
@@ -333,7 +347,11 @@ def measure(bench, frames, settle, results_path):
     n_ok = n_frames_ok = n_frames = n_unsure = n_none = n_skip = 0
     rows = []
     by_scale = {}
+    bench.stop = False
     for k, item in enumerate(bench.plan):
+        if bench.stop:
+            bench.run = f"stopped after {k} digits"
+            break
         if bench.camera.poll() is not None:
             bench.run = f"stopped: pi_webcam ended (exit {bench.camera.returncode})"
             break
@@ -419,7 +437,7 @@ canvas { position: fixed; left: 0; top: 0; }
  <button data-a="y" data-v="-1">&uarr;</button><button data-a="y" data-v="1">&darr;</button>
  <button id="step">step 1</button>
  <button data-p="/api/align">align</button><button data-p="/api/next">next</button>
- <button data-p="/api/start">start run</button><button id="hide">done</button>
+ <button data-p="/api/start">start run</button><button data-p="/api/stop">stop</button><button id="hide">done</button>
 </div>
 <script>
 const c = document.getElementById('c'), ctx = c.getContext('2d');
@@ -497,7 +515,9 @@ VIEW = """<!DOCTYPE html>
 image-rendering: pixelated; border: 1px solid #888; } pre { font-size: 18px; }</style></head><body>
 <p>The camera's region (96x96, what pi_webcam looks at): the phone's square should fill it.</p>
 <p style="float: right; text-align: center">the phone's page:<br><img src="/qr.png" style="width: 232px; height: 232px; border: 0"><br><span id="u"></span></p>
-<img id="v"><pre id="s"></pre><button onclick="fetch('/api/start', {method: 'POST'})">start run</button>
+<img id="v"><pre id="e" style="color: #b00"></pre><pre id="s"></pre>
+<button onclick="fetch('/api/start', {method: 'POST'})">start run</button>
+<button onclick="fetch('/api/stop', {method: 'POST'})">stop run</button>
 <button onclick="fetch('/api/next', {method: 'POST'})">next digit</button>
 <button onclick="fetch('/api/align', {method: 'POST'})">align</button>
 <script>
@@ -505,6 +525,8 @@ fetch('/api/state').then(r => r.json()).then(s => document.getElementById('u').t
 setInterval(async () => {
   document.getElementById('v').src = '/view.png?t=' + Date.now();
   const s = await (await fetch('/api/state')).json();
+  document.getElementById('e').textContent = s.edge === null ? '' : s.edge > 0.05 ?
+    'The edge of the region is not white (' + Math.round(100 * s.edge) + ' % dark): move the phone so that its screen fills the region.' : '';
   document.getElementById('s').textContent = 'last: ' + s.last + '\\nphone: ' + s.mode + ' ' + s.current +
     (s.shown === s.current ? ' (shown)' : '') + '\\nrun: ' + s.run;
 }, 250);
@@ -543,7 +565,10 @@ def handler(bench, args):
             if u.path == "/api/state":
                 with bench.cond:
                     last = bench.lines[-1][1] if bench.lines else ""
+                    pgm = read_pgm(bench.view) if bench.view else None
+                    edge = round(edge_check(pgm), 3) if pgm else None
                     return self.send({"mode": bench.mode, "current": bench.id, "shown": bench.shown, "url": bench.url,
+                                      "edge": edge,
                                       "run": bench.run, "last": last, "camera": bench.camera is not None})
             if u.path == "/qr.png":
                 return self.send(qr_png(bench.url), "image/png")
@@ -562,6 +587,9 @@ def handler(bench, args):
                 with bench.cond:
                     bench.shown = max(bench.shown, int(body.get("id", -1)))
                     bench.cond.notify_all()
+                return self.send({"ok": True})
+            if u.path == "/api/stop":
+                bench.stop = True
                 return self.send({"ok": True})
             if bench.running and u.path in ("/api/next", "/api/align", "/api/start"):
                 return self.send({"error": "a run is going on"}, code=409)
@@ -597,6 +625,7 @@ def main():
     ap.add_argument("--plain", action="store_true", help="no random shift and scale")
     ap.add_argument("--camera", help="run pi_webcam on this camera (e.g. /dev/video0)")
     ap.add_argument("--pi-webcam", default=str(ROOT / "build/pi_webcam/pi_webcam"))
+    ap.add_argument("--zoom", type=int, help="pi_webcam -z: the region is F*96 camera pixels wide (2: 192)")
     ap.add_argument("--frames", type=int, default=5, help="results per digit")
     ap.add_argument("--settle", type=float, default=0.5, help="seconds after the phone shows a digit")
     ap.add_argument("--results", default=str(ROOT / "build/pi_webcam/bench.csv"))
@@ -620,7 +649,8 @@ def main():
     if args.camera:
         Path(args.results).parent.mkdir(parents=True, exist_ok=True)
         bench.view = os.path.join(tempfile.mkdtemp(prefix="fixfold-bench-"), "view.pgm")
-        bench.camera = subprocess.Popen([args.pi_webcam, "-a", "-d", args.camera, "-v", bench.view],
+        bench.camera = subprocess.Popen([args.pi_webcam, "-a", "-d", args.camera, "-v", bench.view]
+                                        + (["-z", str(args.zoom)] if args.zoom else []),
                                         stdout=subprocess.PIPE, text=True, bufsize=1)
         threading.Thread(target=read_camera, args=(bench,), daemon=True).start()
 

@@ -48,13 +48,17 @@ It prints a line whenever the result changes:
 - `paper` and `ink` are the grey levels found in the frame.
 - The time is the computing time per frame: the image preparation and the network.
 
-The digit has to be in the middle square of the frame (480×480 of 640×480). There it should
-fill about half to two thirds of the height. Write with a thick dark pen on white paper, in even
-light.
+The digit has to be in the middle square of the frame (480×480 of 640×480, smaller with `-z`).
+**Only paper (or a white screen) and the digit may be in it.** A dark room, a hand or the edge of
+the sheet in the region spoils the paper and ink levels, and the answers no longer depend on the
+digit. The digit should fill about half to two thirds of the height. Write with a thick dark pen
+on white paper, in even light.
 
 Options:
 - `-d DEVICE`: another camera.
 - `-s WxH`: another frame size (the camera may choose a nearby one).
+- `-z F`: zoom. The region becomes the middle F×96 camera pixels (`-z 2`: 192×192, `-z 1`:
+  96×96). The default is the largest square that fits.
 - `-a`: a line for every frame.
 - `-w FILE`: writes one frame (raw YUYV) and exits. `-r FILE` classifies it again, e.g. on
   another machine or after a change to `digit.c`.
@@ -84,7 +88,15 @@ python3 examples/pi_webcam/phone_bench.py --mnist mnist_test.csv --n 100 --camer
   3. it takes 5 results of `pi_webcam`.
 
   It writes `build/pi_webcam/bench.csv` and a summary (right by majority, per frame, unsure, no
-  digit, by scale).
+  digit, by scale). "stop" ends a run early.
+- **`--zoom 2`:** a phone fills the 192×192 region from about 20 cm, where a fixed-focus webcam
+  is still sharp. Without zoom it would have to be about 10 cm from the camera. `/view` warns in
+  red while the region's edge is not white.
+- **Hold the phone steady:** prop it up instead of holding it.
+  - The first run, held in the hand, without zoom, with a phone that dimmed itself: 20/100,
+    with answers that hardly depended on the digit.
+  - `make pi-webcam-test` reproduces this: with the room in the region the digit is wrong, with
+    zoom 2 all are right.
 - **Phone settings:** turn off auto-lock and automatic brightness, and set the brightness high.
   Over plain HTTP the browser does not keep the screen on.
 

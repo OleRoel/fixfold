@@ -15,13 +15,16 @@
 /* The region: frame_region's last result (Y, 0..255). */
 extern uint8_t frame_roi[DIGIT_ROI][DIGIT_ROI];
 
-/* The middle square of a YUYV frame (w x h pixels, stride bytes per row) into frame_roi: its
- * side the largest multiple of DIGIT_ROI that fits, each region pixel the mean of a square of
- * camera pixels. 0 if the frame is smaller than DIGIT_ROI. */
-int frame_region(const uint8_t *yuyv, int w, int h, int stride);
+/* The middle square of a YUYV frame (w x h pixels, stride bytes per row) into frame_roi, each
+ * region pixel the mean of zoom x zoom camera pixels: the square's side is zoom * DIGIT_ROI.
+ * zoom 0: the largest that fits. 0 if the square does not fit into the frame. */
+int frame_region(const uint8_t *yuyv, int w, int h, int stride, int zoom);
+
+/* The side of the square frame_region takes, in camera pixels (0: does not fit). */
+int frame_side(int w, int h, int zoom);
 
 /* frame_region, then digit.c's three passes and the network: DIGIT_OK with the network's
- * outputs in out, or DIGIT_FLAT / DIGIT_EMPTY; -1 if the frame is too small. */
-int frame_digit(const uint8_t *yuyv, int w, int h, int stride, int16_t *out);
+ * outputs in out, or DIGIT_FLAT / DIGIT_EMPTY; -1 if the square does not fit. */
+int frame_digit(const uint8_t *yuyv, int w, int h, int stride, int zoom, int16_t *out);
 
 #endif

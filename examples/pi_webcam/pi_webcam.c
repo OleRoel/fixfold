@@ -6,11 +6,13 @@
  * classified by fixfold's MNIST CNN in 8 bits: the same image preparation (digit.c) and the same
  * generated network (net.c of `fixfold c --stream`) as examples/uno_camera on an Arduino Uno.
  *
- *   pi_webcam [-d DEVICE] [-s WxH] [-p] [-a] [-v FILE] [-w FILE]   from the camera, until Ctrl-C
- *   pi_webcam -r FILE [-s WxH] [-p]                       one recorded frame
+ *   pi_webcam [-d DEVICE] [-s WxH] [-z F] [-p] [-a] [-v FILE] [-w FILE]   from the camera, until Ctrl-C
+ *   pi_webcam -r FILE [-s WxH] [-z F] [-p]                one recorded frame
  *
  *   -d  the camera (default /dev/video0)
  *   -s  the frame size asked for (default 640x480); the camera may pick another
+ *   -z  zoom: the region the digit is looked for in is the frame's middle F*96 x F*96 pixels
+ *       (F = 1: the smallest; default: the largest square that fits, 480x480 of 640x480)
  *   -p  print the network's 28x28 input with each result
  *   -a  print every frame (default: when the result changes)
  *   -v  after every frame, the region the digit is looked for in (96x96 grey) as a PGM image
@@ -44,6 +46,7 @@
 
 static volatile sig_atomic_t stop;
 static const char *view_path;
+static int zoom;
 static int show_input;
 
 static void on_signal(int sig)
@@ -94,7 +97,7 @@ static int report(const uint8_t *yuyv, int w, int h, int stride, int all, int la
     int16_t out[NET_OUTPUTS];
     digit_preview = show_input ? preview : NULL;
     double t0 = now_us();
-    int st = frame_digit(yuyv, w, h, stride, out);
+    int st = frame_digit(yuyv, w, h, stride, zoom, out);
     double us = now_us() - t0;
     if (view_path && st != -1) write_view();
     if (st != DIGIT_OK) {
@@ -135,8 +138,8 @@ static int from_file(const char *path, int w, int h)
 
 static void usage(void)
 {
-    fprintf(stderr, "usage: pi_webcam [-d DEVICE] [-s WxH] [-p] [-a] [-v FILE] [-w FILE]\n"
-                    "       pi_webcam -r FILE [-s WxH] [-p]\n");
+    fprintf(stderr, "usage: pi_webcam [-d DEVICE] [-s WxH] [-z F] [-p] [-a] [-v FILE] [-w FILE]\n"
+                    "       pi_webcam -r FILE [-s WxH] [-z F] [-p]\n");
     exit(2);
 }
 
@@ -144,10 +147,11 @@ int main(int argc, char **argv)
 {
     const char *dev = "/dev/video0", *record = NULL, *replay = NULL;
     int w = 640, h = 480, all = 0, c;
-    while ((c = getopt(argc, argv, "d:s:pav:w:r:")) != -1) {
+    while ((c = getopt(argc, argv, "d:s:z:pav:w:r:")) != -1) {
         switch (c) {
         case 'd': dev = optarg; break;
         case 's': if (sscanf(optarg, "%dx%d", &w, &h) != 2 || w <= 0 || h <= 0) usage(); break;
+        case 'z': zoom = atoi(optarg); if (zoom < 1) usage(); break;
         case 'p': show_input = 1; break;
         case 'a': all = 1; break;
         case 'v': view_path = optarg; break;
@@ -179,6 +183,11 @@ int main(int argc, char **argv)
     }
     w = (int)fmt.fmt.pix.width;
     h = (int)fmt.fmt.pix.height;
+    if (!frame_side(w, h, zoom)) {
+        fprintf(stderr, "%s: a %dx%d region does not fit into %dx%d (-z %d)\n", dev, zoom * DIGIT_ROI,
+                zoom * DIGIT_ROI, w, h, zoom);
+        return 1;
+    }
     int stride = (int)fmt.fmt.pix.bytesperline;
     if (stride < 2 * w) stride = 2 * w;
 
@@ -205,7 +214,7 @@ int main(int argc, char **argv)
     signal(SIGINT, on_signal);
     signal(SIGTERM, on_signal);
     fprintf(stderr, "%s: %dx%d YUYV, the middle %dx%d square; network hash 0x%08x%s\n", dev, w, h,
-            (w < h ? w : h) / DIGIT_ROI * DIGIT_ROI, (w < h ? w : h) / DIGIT_ROI * DIGIT_ROI, NET_HASH,
+            frame_side(w, h, zoom), frame_side(w, h, zoom), NET_HASH,
             record ? "" : "; Ctrl-C ends");
 
     int last = -1, frames = 0, ret = 0;

@@ -8,9 +8,16 @@
 
 uint8_t frame_roi[DIGIT_ROI][DIGIT_ROI];
 
-int frame_region(const uint8_t *yuyv, int w, int h, int stride)
+int frame_side(int w, int h, int zoom)
 {
-    int f = (w < h ? w : h) / DIGIT_ROI; /* camera pixels per region pixel, each way */
+    int most = (w < h ? w : h) / DIGIT_ROI;
+    int f = zoom ? zoom : most;
+    return f >= 1 && f <= most ? f * DIGIT_ROI : 0;
+}
+
+int frame_region(const uint8_t *yuyv, int w, int h, int stride, int zoom)
+{
+    int f = frame_side(w, h, zoom) / DIGIT_ROI; /* camera pixels per region pixel, each way */
     if (f < 1) return 0;
     int x0 = (w - f * DIGIT_ROI) / 2, y0 = (h - f * DIGIT_ROI) / 2;
     uint32_t sum[DIGIT_ROI];
@@ -26,9 +33,9 @@ int frame_region(const uint8_t *yuyv, int w, int h, int stride)
     return 1;
 }
 
-int frame_digit(const uint8_t *yuyv, int w, int h, int stride, int16_t *out)
+int frame_digit(const uint8_t *yuyv, int w, int h, int stride, int zoom, int16_t *out)
 {
-    if (!frame_region(yuyv, w, h, stride)) return -1;
+    if (!frame_region(yuyv, w, h, stride, zoom)) return -1;
     /* pass 1: the Y values with a neutral second byte, so digit.c takes the first as Y */
     digit_levels_begin();
     for (int r = 0; r < DIGIT_ROI; r++)
