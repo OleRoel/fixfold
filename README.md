@@ -50,7 +50,8 @@ That is a compile error, not a simulation bug.
   Q4.4 takes 0.33 s per inference with 5.5 KB of weights in flash, and streamed row by row
   (`--stream`) it fits an Arduino Uno's ATmega328P: 0.35 s, about 1.2 KB of its 2 KB of RAM.
   [`examples/uno_camera`](examples/uno_camera) reads digits on paper with it through an OV7670
-  camera (tested in simulation).
+  camera (tested in simulation); [`examples/pi_webcam`](examples/pi_webcam) does the same with the
+  same code through a USB webcam on a Raspberry Pi.
 
 **Scope and limits.** Supported: Gemm, MatMul, Add (as bias), Relu, LeakyRelu (alpha 2^-k),
 Sigmoid, Tanh, Conv (with padding), MaxPool, Flatten, Reshape, Identity, Dropout, and a final
@@ -87,6 +88,7 @@ make c-test     # generated C against golden files, native and aarch64 under QEM
 make c-install-test # the install steps on a fresh arm64 Debian (trixie, bookworm) in podman (~3 min)
 make c-avr-test # generated C on an ATmega2560, streamed on an ATmega328P, in simavr (avr-gcc in podman; ~1 min)
 make uno-camera-test # examples/uno_camera (Arduino Uno + OV7670 camera) on synthetic frames and in simavr
+make pi-webcam-test # examples/pi_webcam (USB webcam, V4L2) on synthetic frames, native and aarch64
 make golden     # simulate the generated design against golden vectors (make golden-avalon: over the bus)
 make measure    # cycle counts of a generated CNN by simulation (generate runs it, and measure-avalon)
 make colour-test # colour input + Conv padding: test models, independent references, golden + golden-avalon (~3 min)

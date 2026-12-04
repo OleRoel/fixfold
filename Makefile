@@ -52,7 +52,7 @@ CLASH_EXTS = BinaryLiterals ConstraintKinds DataKinds DeriveAnyClass DeriveGener
              TemplateHaskell TupleSections TypeApplications TypeFamilies TypeOperators
 GHC_CLASH = cd clash && cabal exec -v0 -- ghc -O1 -Wall $(addprefix -X,$(CLASH_EXTS))
 
-.PHONY: help build test example-vhdl generate gen-vhdl measure measure-avalon golden golden-avalon colour-test c-test c-avr-test c-install-test uno-camera uno-camera-test check-core check-model ref-check ref-check-bits bits-test inspect inspect-all clean
+.PHONY: help build test example-vhdl generate gen-vhdl measure measure-avalon golden golden-avalon colour-test c-test c-avr-test c-install-test uno-camera uno-camera-test pi-webcam pi-webcam-test check-core check-model ref-check ref-check-bits bits-test inspect inspect-all clean
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | sort | awk 'BEGIN {FS = ":.*?## "}; {printf "\033[36m%-30s\033[0m %s\n", $$1, $$2}'
@@ -295,6 +295,27 @@ uno-camera-test: uno-camera $(CNN_GOLDEN) ## examples/uno_camera on synthetic fr
 	  || $(PODMAN) build --arch $(AVR_ARCH) -t $(AVR_IMAGE) tests/c/avr
 	@CC="$(CC)" PODMAN="$(PODMAN)" AVR_IMAGE="$(AVR_IMAGE)" tests/c/uno_camera/run.sh $(UNO_DIR) $(CNN_GOLDEN) build/uno_camera \
 	  && echo "uno-camera-test: PASS" || { echo "uno-camera-test: FAIL"; exit 1; }
+
+# examples/pi_webcam: digits through a USB webcam on a Raspberry Pi (or any Linux), with the same
+# image preparation (examples/uno_camera/digit.c) and network as the Uno. pi-webcam gathers the
+# sources in PI_SRC (to build on the Pi: cc -O2 -o pi_webcam *.c) and builds them here, and with
+# CROSS_CC a static aarch64 binary that runs on a Pi as it is.
+PI_OUT = build/pi_webcam
+PI_SRC = $(PI_OUT)/src
+PI_FLAGS = -std=c11 -O2 -Wall -Wextra -Werror
+
+pi-webcam: build ## examples/pi_webcam: sources in build/pi_webcam/src, the program (and pi_webcam-aarch64 with CROSS_CC)
+	@mkdir -p $(PI_SRC)
+	@$(RUN) c $(CNN_ONNX) --bits 8 --frac 4 --stream --out $(PI_SRC) > $(PI_OUT)/fixfold.log
+	@cp examples/pi_webcam/pi_webcam.c examples/pi_webcam/frame.c examples/pi_webcam/frame.h \
+	  $(UNO_DIR)/digit.c $(UNO_DIR)/digit.h $(PI_SRC)/
+	@$(CC) $(PI_FLAGS) -o $(PI_OUT)/pi_webcam $(PI_SRC)/*.c
+	@if [ -n "$(CROSS_CC)" ]; then $(CROSS_CC) $(PI_FLAGS) -static -o $(PI_OUT)/pi_webcam-aarch64 $(PI_SRC)/*.c; fi
+	@echo "pi-webcam: $(PI_OUT)/pi_webcam$(if $(CROSS_CC), and $(PI_OUT)/pi_webcam-aarch64 (static; copy it to the Pi)), sources in $(PI_SRC)"
+
+pi-webcam-test: pi-webcam $(CNN_GOLDEN) ## examples/pi_webcam on synthetic webcam frames, native and aarch64 under QEMU
+	@CC="$(CC)" CROSS_CC="$(CROSS_CC)" QEMU="$(QEMU)" tests/c/pi_webcam/run.sh $(PI_SRC) $(CNN_GOLDEN) $(PI_OUT) \
+	  && echo "pi-webcam-test: PASS" || { echo "pi-webcam-test: FAIL"; exit 1; }
 
 # The install steps on a fresh Raspberry Pi (tests/c/install.sh): what c-test generated plus
 # tests/c/check.c, no GHC, built with Debian's own gcc in an arm64 container per release.
