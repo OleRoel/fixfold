@@ -1,0 +1,8 @@
+# SPDX-FileCopyrightText: 2026 Ole Roel
+# SPDX-License-Identifier: Apache-2.0 WITH AdditionRef-fixfold-output-exception
+# The AVR toolchain of `make c-avr-test`: avr-gcc, avr-libc, and libsimavr with a host compiler
+# for tests/c/avr/sim.c. Built once by the Makefile as localhost/fixfold-avr.
+FROM docker.io/library/debian:trixie
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends gcc-avr avr-libc binutils-avr gcc libc6-dev libelf-dev libsimavr-dev \
+ && rm -rf /var/lib/apt/lists/*

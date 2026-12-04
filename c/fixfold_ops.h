@@ -15,38 +15,58 @@
  *
  * Arithmetic as fixfold's reference model (Gen.Quant.forwardNet), bit-exact:
  *
- *   acc    = (bias << frac) + sum x * w     int64, exact (the biases come shifted)
+ *   acc    = (bias << frac) + sum x * w     exact (the biases come shifted): int32 where Gen.C
+ *                                           proved |acc| < 2^31 for the layer (a32), else int64
  *   result = saturateB (acc >> frac)        arithmetic shift (static assertion below)
  *   result = activation (result)            linear, ReLU, LeakyReLU (>> k), or a table
  *
  * B (bits) is the network's value width, 2 .. 16; the generated NAME.c passes 16 for its last
- * layer with multipliers (the outputs). The values are stored in int16_t for every B.
+ * layer with multipliers (the outputs). Values are stored in int8_t if B <= 8, else in int16_t;
+ * the outputs of the last layer with multipliers (and of everything after it) in int16_t. The
+ * operators take the storage width of their input and output as xb / yb (1: int8_t, 2: int16_t;
+ * the weights and a table are stored as the input), constant at every call.
  *
  * The accumulation is exact, so the order of the sum is free; fixfold_conv2d uses that to apply each
- * weight to a whole output row, a loop compilers vectorise. With gcc, clang and MSVC every function
- * is always inlined (FIXFOLD_INLINE): the shapes are constants at every call, so the compiler
- * specialises the loops. Other compilers get plain static inline and decide themselves.
+ * weight to a whole output row, a loop compilers vectorise. On AVR, which has no vector unit, it
+ * sums each output value in registers instead (FIXFOLD_CONV_DIRECT, 1 by default there; define
+ * it as 0 or 1 to choose). With gcc, clang and MSVC every function
+ * is always inlined (FIXFOLD_INLINE): the shapes and widths are constants at every call, so the
+ * compiler specialises the loops. Other compilers get plain static inline and decide themselves.
  *
- * Indices are int: every buffer and weight array has fewer than 2^31 elements (Gen.C refuses
- * larger networks), and int must have 32 bits (checked below; a 16-bit int, as on AVR or
- * MSP430, would overflow already for the MNIST MLP's 50,176 weights). When fixfold writes this
- * file it adds FIXFOLD_OPS_HASH at the end, which every generated NAME.c checks.
+ * Indices are int. Gen.C refuses arrays of 2^31 elements or more, and every NAME.c checks with
+ * #if that int and the compiler's object size are large enough for its own arrays: a 16-bit int
+ * (AVR, MSP430) takes networks whose arrays have at most 32,767 elements (and bytes).
+ *
+ * AVR (avr-gcc): the weights, biases and tables go into flash (FIXFOLD_FLASH, avr-gcc's __flash,
+ * a GNU C extension: build NAME.c with -std=gnu11, as the Arduino IDE builds .c files). __flash
+ * reaches the first 64 KB of flash. When fixfold writes this file it adds FIXFOLD_OPS_HASH at
+ * the end, which every generated NAME.c checks.
  */
 #ifndef FIXFOLD_OPS_H
 #define FIXFOLD_OPS_H
 
-#include <limits.h>
 #include <stdint.h>
 #include <string.h>
 
-#if INT_MAX < 2147483647
-#error "fixfold_ops.h needs a 32-bit int: its indices go up to 2^31 - 1 (fixfold checks the sizes)"
+#ifdef __cplusplus
+static_assert((-1 >> 1) == -1 && ((int32_t)-1 >> 1) == -1 && ((int64_t)-1 >> 1) == -1,
+              "needs an arithmetic right shift (gcc, clang)");
+#else
+_Static_assert((-1 >> 1) == -1 && ((int32_t)-1 >> 1) == -1 && ((int64_t)-1 >> 1) == -1,
+               "needs an arithmetic right shift (gcc, clang)");
 #endif
 
-#ifdef __cplusplus
-static_assert((-1 >> 1) == -1 && ((int64_t)-1 >> 1) == -1, "needs an arithmetic right shift (gcc, clang)");
+/* Where the constants live: flash on AVR (__flash), ordinary memory elsewhere. Without __flash,
+ * avr-gcc would copy every weight into RAM at start-up. */
+#if defined(__AVR__)
+#if defined(__cplusplus)
+#error "fixfold on AVR: build NAME.c as C (-std=gnu11); C++ has no __flash, the weights would go to RAM"
+#elif defined(__STRICT_ANSI__)
+#error "fixfold on AVR: build NAME.c with -std=gnu11, not c11 (the weights go into flash with __flash, a GNU C extension)"
+#endif
+#define FIXFOLD_FLASH __flash
 #else
-_Static_assert((-1 >> 1) == -1 && ((int64_t)-1 >> 1) == -1, "needs an arithmetic right shift (gcc, clang)");
+#define FIXFOLD_FLASH
 #endif
 
 /* C++ has no restrict, and MSVC's C knows it only from /std:c11 on; all three know __restrict */
@@ -66,16 +86,59 @@ _Static_assert((-1 >> 1) == -1 && ((int64_t)-1 >> 1) == -1, "needs an arithmetic
 #define FIXFOLD_INLINE static inline
 #endif
 
+/* fixfold_conv2d's loop order: 1, one output value at a time, its sum in registers (AVR: about
+ * 3x faster there); 0, one weight over a whole output row, sums in a scratch row (vectorises). */
+#ifndef FIXFOLD_CONV_DIRECT
+#ifdef __AVR__
+#define FIXFOLD_CONV_DIRECT 1
+#else
+#define FIXFOLD_CONV_DIRECT 0
+#endif
+#endif
+
 /* Activations: FIXFOLD_LEAKY takes the shift k (x / 2^k below 0), FIXFOLD_TABLE a table of 1024 entries
  * (Sigmoid, Tanh: Gen.Quant.actTable). */
 enum { FIXFOLD_LINEAR, FIXFOLD_RELU, FIXFOLD_LEAKY, FIXFOLD_TABLE };
 
+/* Element i of an array of int8_t (vb == 1) or int16_t (vb == 2): in memory, in FIXFOLD_FLASH,
+ * and a store. */
+FIXFOLD_INLINE int32_t fixfold_get(const void *p, int i, int vb)
+{
+    return vb == 1 ? ((const int8_t *)p)[i] : ((const int16_t *)p)[i];
+}
+
+FIXFOLD_INLINE int32_t fixfold_getc(const FIXFOLD_FLASH void *p, int i, int vb)
+{
+    return vb == 1 ? ((const FIXFOLD_FLASH int8_t *)p)[i] : ((const FIXFOLD_FLASH int16_t *)p)[i];
+}
+
+FIXFOLD_INLINE void fixfold_put(void *p, int i, int vb, int32_t v)
+{
+    if (vb == 1) ((int8_t *)p)[i] = (int8_t)v;
+    else ((int16_t *)p)[i] = (int16_t)v;
+}
+
+/* The product of two values of vb bytes. For int8_t values the product fits 16 bits: the casts
+ * let the compiler use an 8 x 8 -> 16-bit multiply (one MULS on AVR). */
+FIXFOLD_INLINE int32_t fixfold_mul(int32_t a, int32_t b, int vb)
+{
+    return vb == 1 ? (int16_t)((int8_t)a * (int8_t)b) : a * b;
+}
+
 /* saturateB (acc >> frac): to [-2^(bits-1), 2^(bits-1) - 1], bits = 2 .. 16 */
-FIXFOLD_INLINE int16_t fixfold_sat(int64_t acc, int frac, int bits)
+FIXFOLD_INLINE int32_t fixfold_sat(int64_t acc, int frac, int bits)
 {
     const int64_t hi = ((int64_t)1 << (bits - 1)) - 1, lo = -hi - 1;
     int64_t s = acc >> frac;
-    return (int16_t)(s > hi ? hi : s < lo ? lo : s);
+    return (int32_t)(s > hi ? hi : s < lo ? lo : s);
+}
+
+/* fixfold_sat for a sum known to fit int32 (a32): no 64-bit arithmetic (library calls on AVR). */
+FIXFOLD_INLINE int32_t fixfold_sat32(int32_t acc, int frac, int bits)
+{
+    const int32_t hi = ((int32_t)1 << (bits - 1)) - 1, lo = -hi - 1;
+    int32_t s = acc >> frac;
+    return s > hi ? hi : s < lo ? lo : s;
 }
 
 /* Table entry of v (Gen.Quant.actIndex): v clamped to [-8, 8), then (v + 8) in steps of 1/64. */
@@ -84,78 +147,135 @@ FIXFOLD_INLINE int fixfold_tindex(int32_t v, int frac)
     const int32_t one = (int32_t)1 << frac;
     int32_t off = v + 8 * one;
     off = off < 0 ? 0 : off > 16 * one - 1 ? 16 * one - 1 : off;
-    return frac >= 6 ? off >> (frac - 6) : off << (6 - frac);
+    return (int)(frac >= 6 ? off >> (frac - 6) : off << (6 - frac));
 }
 
-FIXFOLD_INLINE int16_t fixfold_act(int16_t v, int frac, int act, int leak, const int16_t *table)
+/* The activation of v; a table holds values of tb bytes (1 or 2). */
+FIXFOLD_INLINE int32_t fixfold_act(int32_t v, int frac, int act, int leak, const FIXFOLD_FLASH void *table, int tb)
 {
     switch (act) {
     case FIXFOLD_RELU: return v < 0 ? 0 : v;
-    case FIXFOLD_LEAKY: return v < 0 ? (int16_t)(v >> leak) : v;
-    case FIXFOLD_TABLE: return table[fixfold_tindex(v, frac)];
+    case FIXFOLD_LEAKY: return v < 0 ? v >> leak : v;
+    case FIXFOLD_TABLE: return fixfold_getc(table, fixfold_tindex(v, frac), tb);
     default: return v;
     }
 }
 
-/* Dense: x[I] -> y[O], w[O][I], b[O]; results saturated to bits. */
-FIXFOLD_INLINE void fixfold_dense(const int16_t *FIXFOLD_RESTRICT x, int16_t *FIXFOLD_RESTRICT y, const int16_t *FIXFOLD_RESTRICT w,
-                        const int64_t *FIXFOLD_RESTRICT b, int I, int O, int frac, int bits, int act, int leak,
-                        const int16_t *table)
+/* Dense: x[I] -> y[O], w[O][I], b[O]; results saturated to bits. x, w and the table of xb bytes,
+ * y of yb bytes; a32: the sums fit int32 (Gen.C's bound), else they are int64. */
+FIXFOLD_INLINE void fixfold_dense(const void *FIXFOLD_RESTRICT x, int xb, void *FIXFOLD_RESTRICT y, int yb,
+                                  const FIXFOLD_FLASH void *w, const FIXFOLD_FLASH int64_t *b, int I, int O,
+                                  int frac, int bits, int act, int leak, const FIXFOLD_FLASH void *table, int a32)
 {
     for (int o = 0; o < O; o++) {
-        int64_t acc = b[o];
-        for (int i = 0; i < I; i++) acc += (int32_t)x[i] * w[o * I + i];
-        y[o] = fixfold_act(fixfold_sat(acc, frac, bits), frac, act, leak, table);
+        int32_t r;
+        if (a32) { /* the bias fits as well: it is part of the bound */
+            int32_t s = (int32_t)b[o];
+            for (int i = 0; i < I; i++) s += fixfold_mul(fixfold_get(x, i, xb), fixfold_getc(w, o * I + i, xb), xb);
+            r = fixfold_sat32(s, frac, bits);
+        } else {
+            int64_t s = b[o];
+            for (int i = 0; i < I; i++) s += fixfold_mul(fixfold_get(x, i, xb), fixfold_getc(w, o * I + i, xb), xb);
+            r = fixfold_sat(s, frac, bits);
+        }
+        fixfold_put(y, o, yb, fixfold_act(r, frac, act, leak, table, xb));
     }
 }
 
 /* Convolution, stride 1, zero padding P on every side: x[C][H][W] -> y[O][Ho][Wo] with
- * Ho = H + 2P - K + 1 (Wo alike), w[O][C][K][K], b[O]; results saturated to bits.
- * Scratch: pad holds C * (H + 2P) * (W + 2P) values (unused if P == 0), acc Wo values. */
-FIXFOLD_INLINE void fixfold_conv2d(const int16_t *FIXFOLD_RESTRICT x, int16_t *FIXFOLD_RESTRICT y, const int16_t *FIXFOLD_RESTRICT w,
-                         const int64_t *FIXFOLD_RESTRICT b, int C, int H, int W, int O, int K, int P, int frac,
-                         int bits, int act, int leak, const int16_t *table, int16_t *FIXFOLD_RESTRICT pad,
-                         int64_t *FIXFOLD_RESTRICT acc)
+ * Ho = H + 2P - K + 1 (Wo alike), w[O][C][K][K], b[O]; results saturated to bits. x, w, the
+ * table and pad of xb bytes, y of yb bytes.
+ * Scratch: pad holds C * (H + 2P) * (W + 2P) values (unused if P == 0); the accumulators of one
+ * output row, Wo values: acc32 if a32 (the sums fit int32, Gen.C's bound), else acc64 (the other
+ * one is unused; both unused with FIXFOLD_CONV_DIRECT). */
+FIXFOLD_INLINE void fixfold_conv2d(const void *FIXFOLD_RESTRICT x, int xb, void *FIXFOLD_RESTRICT y, int yb,
+                                   const FIXFOLD_FLASH void *w, const FIXFOLD_FLASH int64_t *b, int C, int H,
+                                   int W, int O, int K, int P, int frac, int bits, int act, int leak,
+                                   const FIXFOLD_FLASH void *table, void *FIXFOLD_RESTRICT pad, int a32,
+                                   int32_t *FIXFOLD_RESTRICT acc32, int64_t *FIXFOLD_RESTRICT acc64)
 {
     const int Hp = H + 2 * P, Wp = W + 2 * P, Ho = Hp - K + 1, Wo = Wp - K + 1;
-    const int16_t *xp = x;
+    const void *xp = x;
     if (P > 0) { /* the input inside a zero border, so no tap needs a bounds test */
-        memset(pad, 0, sizeof(int16_t) * (size_t)(C * Hp * Wp));
+        memset(pad, 0, (size_t)xb * (size_t)(C * Hp * Wp));
         for (int c = 0; c < C; c++)
             for (int r = 0; r < H; r++)
-                memcpy(&pad[(c * Hp + r + P) * Wp + P], &x[(c * H + r) * W], sizeof(int16_t) * (size_t)W);
+                memcpy((char *)pad + (size_t)xb * (size_t)((c * Hp + r + P) * Wp + P),
+                       (const char *)x + (size_t)xb * (size_t)((c * H + r) * W), (size_t)xb * (size_t)W);
         xp = pad;
+    }
+    if (FIXFOLD_CONV_DIRECT) { /* running offsets: index products cost several MULs on AVR */
+        for (int o = 0; o < O; o++) {
+            const int wo = o * C * K * K;
+            const int64_t bo = b[o];
+            int yo = o * Ho * Wo;
+            for (int oy = 0; oy < Ho; oy++)
+                for (int ox = 0; ox < Wo; ox++, yo++) {
+                    int32_t r;
+                    if (a32) { /* the bias fits as well: it is part of the bound */
+                        int32_t s = (int32_t)bo;
+                        int wi = wo;
+                        for (int c = 0, xc = oy * Wp + ox; c < C; c++, xc += Hp * Wp)
+                            for (int i = 0, xi = xc; i < K; i++, xi += Wp)
+                                for (int j = 0; j < K; j++, wi++)
+                                    s += fixfold_mul(fixfold_get(xp, xi + j, xb), fixfold_getc(w, wi, xb), xb);
+                        r = fixfold_sat32(s, frac, bits);
+                    } else {
+                        int64_t s = bo;
+                        int wi = wo;
+                        for (int c = 0, xc = oy * Wp + ox; c < C; c++, xc += Hp * Wp)
+                            for (int i = 0, xi = xc; i < K; i++, xi += Wp)
+                                for (int j = 0; j < K; j++, wi++)
+                                    s += fixfold_mul(fixfold_get(xp, xi + j, xb), fixfold_getc(w, wi, xb), xb);
+                        r = fixfold_sat(s, frac, bits);
+                    }
+                    fixfold_put(y, yo, yb, fixfold_act(r, frac, act, leak, table, xb));
+                }
+        }
+        return;
     }
     for (int o = 0; o < O; o++)
         for (int oy = 0; oy < Ho; oy++) {
-            for (int ox = 0; ox < Wo; ox++) acc[ox] = b[o];
+            /* the bias fits as well: it is part of the bound */
+            for (int ox = 0; ox < Wo; ox++)
+                if (a32) acc32[ox] = (int32_t)b[o];
+                else acc64[ox] = b[o];
             for (int c = 0; c < C; c++)
                 for (int i = 0; i < K; i++) {
-                    const int16_t *row = &xp[(c * Hp + oy + i) * Wp];
+                    const int row = (c * Hp + oy + i) * Wp;
                     for (int j = 0; j < K; j++) { /* one weight over the whole output row */
-                        const int32_t wv = w[((o * C + c) * K + i) * K + j];
-                        for (int ox = 0; ox < Wo; ox++) acc[ox] += (int32_t)row[ox + j] * wv;
+                        const int32_t wv = fixfold_getc(w, ((o * C + c) * K + i) * K + j, xb);
+                        if (a32)
+                            for (int ox = 0; ox < Wo; ox++) acc32[ox] += fixfold_mul(fixfold_get(xp, row + ox + j, xb), wv, xb);
+                        else
+                            for (int ox = 0; ox < Wo; ox++) acc64[ox] += fixfold_mul(fixfold_get(xp, row + ox + j, xb), wv, xb);
                     }
                 }
-            int16_t *yr = &y[(o * Ho + oy) * Wo];
-            for (int ox = 0; ox < Wo; ox++) yr[ox] = fixfold_act(fixfold_sat(acc[ox], frac, bits), frac, act, leak, table);
+            const int yr = (o * Ho + oy) * Wo;
+            for (int ox = 0; ox < Wo; ox++)
+                fixfold_put(y, yr + ox, yb,
+                            fixfold_act(a32 ? fixfold_sat32(acc32[ox], frac, bits) : fixfold_sat(acc64[ox], frac, bits),
+                                        frac, act, leak, table, xb));
         }
 }
 
 /* Max pooling K x K, stride K (rows and columns past the last full window dropped):
- * x[C][H][W] -> y[C][H / K][W / K]. */
-FIXFOLD_INLINE void fixfold_maxpool(const int16_t *FIXFOLD_RESTRICT x, int16_t *FIXFOLD_RESTRICT y, int C, int H, int W, int K)
+ * x[C][H][W] -> y[C][H / K][W / K]; x of xb bytes, y of yb bytes. */
+FIXFOLD_INLINE void fixfold_maxpool(const void *FIXFOLD_RESTRICT x, int xb, void *FIXFOLD_RESTRICT y, int yb,
+                                    int C, int H, int W, int K)
 {
     const int Ho = H / K, Wo = W / K;
     for (int c = 0; c < C; c++)
         for (int oy = 0; oy < Ho; oy++)
             for (int ox = 0; ox < Wo; ox++) {
-                const int16_t *p = &x[(c * H + oy * K) * W + ox * K];
-                int16_t m = p[0];
+                const int p = (c * H + oy * K) * W + ox * K;
+                int32_t m = fixfold_get(x, p, xb);
                 for (int i = 0; i < K; i++)
-                    for (int j = 0; j < K; j++)
-                        if (p[i * W + j] > m) m = p[i * W + j];
-                y[(c * Ho + oy) * Wo + ox] = m;
+                    for (int j = 0; j < K; j++) {
+                        const int32_t v = fixfold_get(x, p + i * W + j, xb);
+                        if (v > m) m = v;
+                    }
+                fixfold_put(y, (c * Ho + oy) * Wo + ox, yb, m);
             }
 }
 

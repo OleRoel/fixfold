@@ -32,7 +32,7 @@ import System.FilePath (takeFileName, (</>))
 import System.IO (hPutStrLn, stderr)
 import Text.Read (readMaybe)
 
-import Gen.C (cNameProblem, cTooLarge, renderC)
+import Gen.C (cFootprint, cNameProblem, cTooLarge, renderC)
 import Gen.Clash
 import Gen.Qnet (renderQnet)
 import Gen.Golden (Golden (..), Report (..), checkGolden, parseGolden, renderGolden)
@@ -312,6 +312,9 @@ genC path (out, fmt, name) = do
       forM_ (cTooLarge q) $ \e -> hPutStrLn stderr (path ++ ": " ++ e) >> exitFailure
       createDirectoryIfMissing True out
       forM_ files $ \(f, text) -> writeFile (out </> f) text
+      let (consts, statics, io) = cFootprint fmt q
       putStrLn (fmtName fmt ++ ", network hash 0x" ++ showHex (netHashOps fmt q) ""
                 ++ ", " ++ show (case q of o : _ -> qOpIn o; [] -> 0) ++ " inputs")
+      putStrLn ("memory: " ++ show consts ++ " bytes of constants (weights, biases, tables; flash on AVR), "
+                ++ show statics ++ " bytes of static buffers, " ++ show io ++ " bytes for the caller's input and output")
       putStrLn ("wrote " ++ intercalate ", " [out </> f | (f, _) <- files])

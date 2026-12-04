@@ -146,10 +146,26 @@ run.
   faster on a PC than the six nested loops of the definition (on arm64, Debian's gcc vectorises it
   at `-O2` only for rows of a multiple of 8, otherwise at `-O3`). Unrolling with the weights as constants was measured and not adopted: slower
   with gcc, and the code grows with the number of weights.
-- The accumulation is int64 and exact, so the loop order does not change any result.
+- The accumulation is exact, so the loop order does not change any result. It is int32 where the
+  generator proves it fits (per output `|bias << f| + sum |w| * 2^(B-1) < 2^31`, from the weights),
+  else int64. On a PC int32 made the MNIST MLP 3.9× faster (6.3 → 1.6 µs) and the CNN 15 %
+  (46 → 39 µs); it holds for every layer of the test models except the MNIST CNN's convolutions
+  in Q8.8 and the MNIST MLP in Q4.12, which keep int64 (both in `make c-test`).
 - `--bits B`: every operator saturates to B bits (`NAME_BITS`, a constant at each call), the last
-  one with multipliers to 16. The values stay in `int16_t`, so the arrays are as large as with
-  16 bits; `int8_t` storage would halve them.
+  one with multipliers to 16. With B <= 8 the values are stored in `int8_t` (`NAME_value`, also
+  the type of the input), else in `int16_t`; the outputs of the last layer with multipliers and
+  everything after it in `int16_t`. The operators take the storage width as a constant
+  argument. On a PC, 8-bit storage is not faster than 16 bits (gcc 52 against 39 µs for the CNN,
+  clang 24 µs): it is for memory.
+- **AVR** (avr-gcc): weights, biases and tables are `__flash` (`FIXFOLD_FLASH`), so `NAME.c` needs
+  `-std=gnu11` (as the Arduino IDE builds `.c` files; the header says so with `#error` otherwise).
+  `int` has 16 bits there: every `NAME.c` checks with `#if` that `int` and the largest object
+  reach its largest array, so the 8-bit MNIST MLP (50,176 weights in one array) stops with a
+  message. Convolutions sum each output in registers on AVR (`FIXFOLD_CONV_DIRECT`), and `NAME.c`
+  raises itself to `-O3` there (`#pragma GCC optimize`): with the Arduino IDE's `-Os` the MNIST CNN
+  takes 20.3 M cycles, with the pragma 5.2 M, for 2 KB more flash.
+- `fixfold c` prints the memory a network takes: constants (flash on AVR), static buffers, and the
+  caller's input and output.
 - `fixfold_ops.h` carries a hash of itself; every `NAME.c` checks it at compile time, so a
   network builds only with the operators it was generated for.
 
@@ -166,6 +182,7 @@ not share fixfold's code:
 | Hardware | the generated design, simulated cycle by cycle, with and without stalls, against the golden file; cycle counts as generated | `make golden` |
 | Hardware over the bus | the Avalon wrapper with a host's bus sequence (packed and single writes, bus gaps, START while busy) | `make golden-avalon` |
 | C | the generated C, natively, from C++, and for aarch64 under QEMU; also with Debian's own gcc in fresh arm64 containers | `make c-test`, `make c-install-test` |
+| C on AVR | the generated C on an ATmega2560 at 16 MHz in simavr (avr-gcc, `-Os`), against the golden files; cycles per inference, flash and RAM | `make c-avr-test` |
 | Synthesis | Quartus alone: resources and timing at 100 MHz on the Agilex 5 | `make check-core` |
 
 Test models: two trained MNIST networks (`tests/models/`) and models with random weights made by
@@ -189,8 +206,24 @@ by `--simd` per layer:
 With 9,8,1 the 784 input beats are the limit (98 DSP blocks, about 6,900 ALMs, 100 MHz met). On the board (SiliconBrain, DE25-Nano): 12.2 µs
 per inference, 10,000 of 10,000 MNIST test images bit-exact against the C reference, timing met.
 
-Generated C on a PC (gcc `-O2`): the MLP in about 6.5 µs, the MNIST CNN in about 47 µs per
+Generated C on a PC (gcc `-O2`, Q8.8): the MLP in about 1.6 µs, the MNIST CNN in about 39 µs per
 inference.
+
+Generated C on an AVR at 16 MHz (ATmega2560 in simavr, avr-gcc 14 `-Os`, `make c-avr-test`; all
+bit-exact):
+
+| Network | Format | ms per inference | Flash | RAM (static) |
+|---|---|---|---|---|
+| MNIST CNN | Q4.4 | 328 | 30.1 KB | 7.7 KB |
+| c2 (3×15×15, conv 5×5 pad 2, conv 3×3) | Q4.4 | 207 | 23.9 KB | 3.6 KB |
+| c2 | Q8.8 | 527 | 40.5 KB | 7.0 KB |
+| l18 (3×18×18 colour CNN) | Q5.3 | 298 | 33.4 KB | 5.6 KB |
+| c1 (3×16×16, conv 3×3 pad 1) | Q8.8 | 228 | 46.3 KB | 6.2 KB |
+
+Flash and RAM include the test program and its golden vectors (the MNIST CNN's 23 input vectors
+are 18 KB of the flash); the network alone is what `fixfold c` prints (MNIST CNN in Q4.4: 5.5 KB
+of constants, 6.9 KB of buffers, 0.8 KB of input and output). About 27 cycles per MAC, most of it
+in the convolutions.
 
 **Choosing the Q format.** One format holds weights, biases, inputs and every layer's output, so
 choose `f` by the range of the values before each activation, not by the weights: a value
@@ -231,8 +264,12 @@ layer to 8 bits as well would give 85.5 % (MLP) and 79.3 % (CNN): the logits tie
 - Conv: square kernel, stride 1, same padding on all sides, no groups or dilation. MaxPool:
   kernel = stride, no padding.
 - One Q format for the whole network; post-training quantization only. Values narrower than
-  16 bits (`--bits`) everywhere; the C target stores them in `int16_t` all the same, and
-  network.qnet (`--qnet`, SiliconBrain's host tools) holds 16-bit networks only.
+  16 bits (`--bits`) everywhere; network.qnet (`--qnet`, SiliconBrain's host tools) holds 16-bit
+  networks only.
+- The C target computes layer by layer, with two buffers for the intermediate values: the 8-bit
+  MNIST CNN needs 6.9 KB of them (the first convolution's output alone 5.4 KB). That fits an
+  ATmega2560 (8 KB of RAM), not an ATmega328P (2 KB, Arduino Uno); for those, a streaming mode
+  (a few rows per layer, as the FPGA's windows) would be needed.
 - The Avalon wrapper takes at most 1024 inputs (a wider register map would be an interface
   change); the C target has no such limit.
 - Window shift registers, not line buffers: fine for small images, not for whole camera frames.

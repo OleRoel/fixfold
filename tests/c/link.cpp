@@ -17,8 +17,8 @@
 
 static int malformed(const char *path)
 {
-    std::fprintf(stderr, "%s: malformed golden file, or not %d inputs / %d outputs (vector 1)\n", path,
-                 NET_INPUTS, NET_OUTPUTS);
+    std::fprintf(stderr, "%s: malformed golden file, or not %d inputs of %d bits / %d outputs (vector 1)\n", path,
+                 NET_INPUTS, NET_BITS, NET_OUTPUTS);
     return 2;
 }
 
@@ -33,13 +33,15 @@ int main(int argc, char **argv)
         std::perror(argv[1]);
         return 2;
     }
-    static int16_t x[NET_INPUTS], y[NET_OUTPUTS];
+    static net_value x[NET_INPUTS];
+    static int16_t y[NET_OUTPUTS];
+    const long vmax = (1L << (NET_BITS - 1)) - 1; // the inputs are NET_BITS wide
     std::string key;
     while (f >> key && key != "in") std::getline(f, key);
     for (int i = 0; i < NET_INPUTS; i++) {
         int v;
-        if (!(f >> v) || v < -32768 || v > 32767) return malformed(argv[1]);
-        x[i] = static_cast<int16_t>(v);
+        if (!(f >> v) || v < -vmax - 1 || v > vmax) return malformed(argv[1]);
+        x[i] = static_cast<net_value>(v);
     }
     if (!(f >> key) || key != "out") return malformed(argv[1]);
     net_forward(x, y);
