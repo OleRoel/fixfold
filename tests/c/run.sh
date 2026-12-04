@@ -1,7 +1,8 @@
 #!/bin/sh
 # SPDX-FileCopyrightText: 2026 Ole Roel
 # SPDX-License-Identifier: Apache-2.0 WITH AdditionRef-fixfold-output-exception
-# run.sh NAME MODEL.onnx GOLDEN.txt OUTDIR - one model of `make c-test`:
+# run.sh NAME MODEL.onnx GOLDEN.txt OUTDIR [ARGS...] - one model of `make c-test` (ARGS: more
+# arguments of fixfold c, such as --stream):
 #
 #   fixfold c MODEL.onnx --out OUTDIR/NAME           net.c, net.h, fixfold_ops.h (Gen.C), in the
 #                                                    format of GOLDEN.txt (its frac and bits lines)
@@ -14,13 +15,14 @@
 # Prints one line per target; exit status 1 if any check fails.
 set -eu
 name=$1 model=$2 golden=$3 out=$4/$1
+shift 4
 here=$(dirname "$0")
 flags="-O2 -std=c11 -Wall -Wextra -Wpedantic -Werror"
 mkdir -p "$out"
 
 frac=$(awk '$1 == "frac" { print $2; exit }' "$golden")
 bits=$(awk '$1 == "bits" { print $2; exit }' "$golden")
-$RUN c "$model" --out "$out" --frac "${frac:-8}" --bits "${bits:-16}" > "$out.log" 2>&1 || { cat "$out.log"; exit 1; }
+$RUN c "$model" --out "$out" --frac "${frac:-8}" --bits "${bits:-16}" "$@" > "$out.log" 2>&1 || { cat "$out.log"; exit 1; }
 status=0
 
 # result TARGET COMMAND...: one line with the checker's output; a failed run without output gives

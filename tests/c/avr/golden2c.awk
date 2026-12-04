@@ -1,10 +1,11 @@
 # SPDX-FileCopyrightText: 2026 Ole Roel
 # SPDX-License-Identifier: Apache-2.0 WITH AdditionRef-fixfold-output-exception
 # golden2c.awk - a golden file (docs/formats.md) as C arrays in AVR flash, for check_avr.c:
-#   awk -f golden2c.awk golden.txt > golden_avr.h
+#   awk -f golden2c.awk [-v max=N] golden.txt > golden_avr.h   (max: only the first N vectors)
 # GOLDEN_N, GOLDEN_HASH, golden_in[GOLDEN_N] (each NET_INPUTS net_value), golden_out[..][NET_OUTPUTS],
 # golden_argmax[..]. Included after net.h.
 $1 == "hash" { hash = $2 }
+$1 == "in" && max && n >= max { exit }
 $1 == "in" { n++; s = $2; for (i = 3; i <= NF; i++) s = s ", " $i; ins[n] = s }
 $1 == "out" {
     s = $2; for (i = 3; i <= NF && $i != "argmax"; i++) s = s ", " $i
