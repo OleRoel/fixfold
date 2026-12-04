@@ -3,13 +3,15 @@
 {-# LANGUAGE TemplateHaskell #-}
 
 -- | A C version of the quantized network, for processors (a Raspberry Pi, a
--- PC, a microcontroller with a 32-bit @int@: the operators refuse a 16-bit
--- one): the second compile target next to 'Gen.Clash',
+-- PC, a microcontroller; on AVR the constants go into flash, and with a
+-- 16-bit @int@ the arrays must have at most 32,767 elements, which NAME.c
+-- checks): the second compile target next to 'Gen.Clash',
 -- from the same 'QOp's, bit-exact with 'Gen.Quant.forwardNet' and so with
 -- the FPGA core. Three files (C11, no dependencies but the C library):
 --
--- > NAME.h               NAME_INPUTS, NAME_OUTPUTS, NAME_FRAC, NAME_BITS, NAME_HASH, and
--- >                      void NAME_forward (const int16_t *in, int16_t *out);  raw Q values, ONNX order
+-- > NAME.h               NAME_INPUTS, NAME_OUTPUTS, NAME_FRAC, NAME_BITS, NAME_HASH, NAME_value
+-- >                      (int8_t if B <= 8, else int16_t), and
+-- >                      void NAME_forward (const NAME_value *in, int16_t *out);  raw Q values, ONNX order
 -- >                      int  NAME_argmax (const int16_t *out);                first maximum, as the core
 -- >                      (an @extern "C"@ block, so C++ can call it too)
 -- > NAME.c               generated: the weights, the buffers, one call per operator
@@ -27,7 +29,7 @@
 -- The shapes are compile-time constants and the weights @static const@
 -- arrays, so there is no parser, heap or size limit on the target. The
 -- intermediate values live in static buffers: one call at a time.
-module Gen.C (renderC, cNameProblem, cTooLarge, opsFile) where
+module Gen.C (renderC, cNameProblem, cTooLarge, cFootprint, opsFile) where
 
 import Data.Bits (xor)
 import Data.Char (isAscii, isAsciiLower, isDigit, isPrint, ord, toUpper)
@@ -142,9 +144,88 @@ opsHashC = "0x" ++ showHex (foldl' step 2166136261 opsHeader :: Word32) "u"
   where
     step h ch = (h `xor` fromIntegral (ord ch)) * 16777619
 
+-- | Bytes of a value of the format in the C target: 1 (int8_t) if B <= 8, else 2 (int16_t).
+valueBytes :: Fmt -> Int
+valueBytes (Fmt bits _) = if bits <= 8 then 1 else 2
+
+-- | The C type of a value of the format.
+valueType :: Fmt -> String
+valueType fmt = if valueBytes fmt == 1 then "int8_t" else "int16_t"
+
+-- | Index of the last operator with multipliers (-1: none); it and everything after it
+-- produce 16-bit outputs.
+lastMacOf :: [QOp] -> Int
+lastMacOf ops = last ((-1) : [k | (k, op) <- zip [0 ..] ops, case op of QPool {} -> False; _ -> True])
+
+-- | Bytes per output value of operator k.
+outBytes :: Fmt -> [QOp] -> Int -> Int
+outBytes fmt ops k = if k >= lastMacOf ops then 2 else valueBytes fmt
+
+-- | The two buffers of NAME_forward (operator k writes buffer k mod 2, the last one writes
+-- out): per buffer its C type and its number of elements.
+buffers :: Fmt -> [QOp] -> [(String, Int)]
+buffers fmt ops = [buf a | a <- [0, 1], any ((== a) . (`mod` 2) . fst) inner]
+  where
+    inner = [(k, op) | (k, op) <- zip [0 ..] ops, k < length ops - 1]
+    buf a =
+      let mine = [(qOpOut op, outBytes fmt ops k) | (k, op) <- inner, k `mod` 2 == a]
+          bytes = maximum [n * b | (n, b) <- mine]
+       in if any ((== 2) . snd) mine || valueBytes fmt == 2
+            then ("int16_t", (bytes + 1) `div` 2)
+            else ("int8_t", bytes)
+
+-- | Whether the sums of an operator with multipliers fit int32: per output
+-- |bias << frac| + sum |w| * 2^(B-1) < 2^31 (the inputs are B-bit values, at least -2^(B-1)).
+-- Then fixfold_dense / fixfold_conv2d accumulate in int32, else in int64; both are exact.
+acc32 :: Fmt -> QOp -> Bool
+acc32 (Fmt bits frac) op = case op of
+  QDense l -> fits (qOut l) (qW l) (qB l)
+  QConvOp cv -> fits (qcO cv) (qcW_ cv) (qcB cv)
+  QPool {} -> False
+  where
+    fits o wt b =
+      let n = U.length wt `div` max 1 o
+          bound k = abs (toInteger (b U.! k)) * 2 ^ frac
+                      + sum [abs (toInteger (wt U.! (k * n + i))) | i <- [0 .. n - 1]] * 2 ^ (bits - 1)
+       in all (\k -> bound k < 2 ^ (31 :: Int)) [0 .. o - 1]
+
+-- | The scratch of fixfold_conv2d: the zero-padded input of the largest padded layer (values of
+-- the format) and the accumulators of one output row (int32_t for the layers that fit 'acc32',
+-- int64_t for the others).
+scratch :: Fmt -> [QOp] -> (Int, Int, Int)
+scratch fmt ops =
+  ( maximum (0 : [qcC cv * (qcH cv + 2 * qcP cv) * (qcW cv + 2 * qcP cv) | cv <- convs, qcP cv > 0])
+  , maximum (0 : [convOutW cv | cv <- convs, acc32 fmt (QConvOp cv)])
+  , maximum (0 : [convOutW cv | cv <- convs, not (acc32 fmt (QConvOp cv))]) )
+  where
+    convs = [cv | QConvOp cv <- ops]
+
+-- | What a network takes on the target, in bytes: (constants: weights, biases, tables;
+-- static buffers and scratch of NAME_forward; the caller's input and output arrays).
+cFootprint :: Fmt -> [QOp] -> (Int, Int, Int)
+cFootprint fmt ops = (consts, statics, io)
+  where
+    vb = valueBytes fmt
+    consts =
+      sum [qOut l * (qIn l * vb + 8) | QDense l <- ops]
+        + sum [qcO cv * (qcC cv * qcK cv * qcK cv * vb + 8) | QConvOp cv <- ops]
+        + sum [1024 * vb | a <- [Sigmoid, Tanh], a `elem` concatMap opActs ops]
+    (padN, acc32N, acc64N) = scratch fmt ops
+    statics = sum [n * (if t == "int8_t" then 1 else 2) | (t, n) <- buffers fmt ops] + padN * vb + acc32N * 4 + acc64N * 8
+    io = case ops of
+      o : _ -> qOpIn o * vb + qOpOut (last ops) * 2
+      [] -> 0
+
+-- | The activations of an operator.
+opActs :: QOp -> [Act]
+opActs (QDense l) = [qAct l]
+opActs (QConvOp c) = [qcAct c]
+opActs _ = []
+
 -- | NAME.h, NAME.c and 'opsFile' for a network (@source@: the model's file
--- name, for the comments). Values of the format's B bits, stored in int16_t;
--- the last operator with multipliers saturates to 16 bits ('Gen.Quant.forwardNet').
+-- name, for the comments). Values of the format's B bits, stored in int8_t
+-- (B <= 8) or int16_t; the last operator with multipliers saturates to 16 bits
+-- ('Gen.Quant.forwardNet'), its outputs and all after it are int16_t.
 renderC :: String -> String -> Fmt -> [QOp] -> [(FilePath, String)]
 renderC name sourceName fmt@(Fmt bits frac) ops = [(name ++ ".h", header), (name ++ ".c", body), (opsFile, opsWritten)]
   where
@@ -158,17 +239,22 @@ renderC name sourceName fmt@(Fmt bits frac) ops = [(name ++ ".h", header), (name
     qfmt = fmtName fmt
     -- the outputs: 16 bits, for every B
     outFmt = if bits == 16 then qfmt else fmtName (Fmt 16 frac)
-    lastMac = last ((-1) : [k | (k, op) <- numbered, case op of QPool {} -> False; _ -> True])
+    lastMac = lastMacOf ops
     tableActs = [a | a <- [Sigmoid, Tanh], a `elem` concatMap opActs ops]
-    opActs (QDense l) = [qAct l]
-    opActs (QConvOp c) = [qcAct c]
-    opActs _ = []
-    bufSize = maximum (1 : map qOpOut (drop 1 (reverse ops)))
     numbered = zip [0 :: Int ..] ops
-    convs = [cv | QConvOp cv <- ops]
-    -- fixfold_conv2d's scratch: the zero-padded input of the largest padded layer, one output row
-    padSize = maximum (0 : [qcC cv * (qcH cv + 2 * qcP cv) * (qcW cv + 2 * qcP cv) | cv <- convs, qcP cv > 0])
-    accSize = maximum (0 : map convOutW convs)
+    (padSize, acc32Size, acc64Size) = scratch fmt ops
+    vb = valueBytes fmt
+    vt = valueType fmt
+    valT = name ++ "_value"
+    bufs = buffers fmt ops
+    -- the largest array (elements, and bytes): weights, a buffer, the padded input, in and out;
+    -- int and the object size must reach it (checked in NAME.c)
+    arrays =
+      [(qOut l * qIn l, vb) | QDense l <- ops] ++ [(qcO cv * qcC cv * qcK cv * qcK cv, vb) | QConvOp cv <- ops]
+        ++ [(n, if t == "int8_t" then 1 else 2) | (t, n) <- bufs] ++ [(padSize, vb), (nIn, vb), (nOut, 2)]
+        ++ [(1024, vb) | not (null tableActs)]
+    maxElems = maximum (map fst arrays)
+    maxBytes = maximum [n * b | (n, b) <- arrays]
 
     header =
       unlines $
@@ -185,9 +271,9 @@ renderC name sourceName fmt@(Fmt bits frac) ops = [(name ++ ".h", header), (name
              , " * " ++ name ++ "_forward: " ++ show nIn ++ " raw " ++ qfmt ++ " inputs in ONNX's order (an image"
              , " * channel-major: all of channel 0, then channel 1, ...) -> " ++ show nOut ++ " raw " ++ outFmt ++ " outputs;"
              ]
-          ++ [ " * the values are " ++ show bits ++ " bit wide, in int16_t (inputs must be in that range), the outputs"
+          ++ [ " * the values are " ++ show bits ++ " bit wide, in " ++ vt ++ " (" ++ valT ++ "; inputs must be in that range),"
              | bits /= 16 ]
-          ++ [ " * 16 bit, as the last layer saturates to 16 bits." | bits /= 16 ]
+          ++ [ " * the outputs 16 bit, as the last layer saturates to 16 bits." | bits /= 16 ]
           ++ [ " * In and out must not overlap. It uses static buffers: one call at a time. Build " ++ name ++ ".c as C,"
              , " * with " ++ opsFile ++ " (the operators) in the same directory."
              , " */"
@@ -206,7 +292,10 @@ renderC name sourceName fmt@(Fmt bits frac) ops = [(name ++ ".h", header), (name
              , "#define " ++ up ++ "_BITS " ++ show bits ++ " /* value width; the outputs are 16 bit */"
              , "#define " ++ up ++ "_HASH " ++ hash ++ "u /* fixfold's network hash, as in golden.txt */"
              , ""
-             , "void " ++ name ++ "_forward(const int16_t *in, int16_t *out);"
+             , "/* The type of an input value (" ++ show bits ++ " bits). */"
+             , "typedef " ++ vt ++ " " ++ valT ++ ";"
+             , ""
+             , "void " ++ name ++ "_forward(const " ++ valT ++ " *in, int16_t *out);"
              , ""
              , "/* Index of the first maximal output (as the core's ARGMAX register). */"
              , "int " ++ name ++ "_argmax(const int16_t *out);"
@@ -223,11 +312,24 @@ renderC name sourceName fmt@(Fmt bits frac) ops = [(name ++ ".h", header), (name
         [ unlines
             [ "/* " ++ name ++ ".c - generated by fixfold (Gen.C) from " ++ source ++ "; do not edit. See " ++ name ++ ".h;"
             , " * the operators are in " ++ opsFile ++ ". " ++ outputNotice ++ " */"
+            , "/* AVR: this file at -O3 even in an -Os build (the Arduino IDE's): about 3.7x faster for the"
+            , " * MNIST CNN, about 2 KB more flash (measured in simavr) */"
+            , "#if defined(__AVR__)"
+            , "#pragma GCC optimize (\"O3\")"
+            , "#endif"
+            , "#include <limits.h>"
             , "#include \"" ++ name ++ ".h\""
             , "#include \"" ++ opsFile ++ "\""
             , ""
             , "#if !defined(FIXFOLD_OPS_HASH) || FIXFOLD_OPS_HASH != " ++ opsHashC
             , "#error \"" ++ opsFile ++ " is not the one this file was generated with: generate both with the same fixfold\""
+            , "#endif"
+            , "/* the largest array has " ++ show maxElems ++ " elements; the largest " ++ show maxBytes ++ " bytes */"
+            , "#if INT_MAX < " ++ show maxElems
+            , "#error \"" ++ name ++ ": an array of " ++ show maxElems ++ " elements, more than int indexes on this compiler (a 16-bit int: at most 32767)\""
+            , "#endif"
+            , "#if PTRDIFF_MAX < " ++ show maxBytes
+            , "#error \"" ++ name ++ ": an array of " ++ show maxBytes ++ " bytes, more than this compiler's largest object (AVR: 32767)\""
             , "#endif"
             ]
         ]
@@ -239,7 +341,7 @@ renderC name sourceName fmt@(Fmt bits frac) ops = [(name ++ ".h", header), (name
     tableCode =
       unlines $
         concat
-          [ ["static const int16_t " ++ tableName a ++ "[" ++ show (U.length t) ++ "] = {"] ++ wrap 4 (U.toList t) ++ ["};"]
+          [ ["static const FIXFOLD_FLASH " ++ vt ++ " " ++ tableName a ++ "[" ++ show (U.length t) ++ "] = {"] ++ wrap 4 (U.toList t) ++ ["};"]
           | a <- tableActs
           , Just t <- [actTable fmt a]
           ]
@@ -260,46 +362,58 @@ renderC name sourceName fmt@(Fmt bits frac) ops = [(name ++ ".h", header), (name
 
     -- the weights and biases of operator k (none for pooling)
     constants k op = case op of
-      QDense (QLayer i o _ wt b) -> [arrays [o, i] wt b]
-      QConvOp (QConv c _ _ o kk _ _ wt b) -> [arrays [o, c, kk, kk] wt b]
+      QDense (QLayer i o _ wt b) -> [arrayDecls [o, i] wt b]
+      QConvOp (QConv c _ _ o kk _ _ wt b) -> [arrayDecls [o, c, kk, kk] wt b]
       QPool {} -> []
       where
-        arrays wDims wt b =
+        arrayDecls wDims wt b =
           unlines $
             ["/* operator " ++ show k ++ ": " ++ describe op ++ " */"]
-              ++ ["static const int16_t " ++ wName k ++ concatMap (\x -> "[" ++ show x ++ "]") wDims ++ " = {"]
+              ++ ["static const FIXFOLD_FLASH " ++ vt ++ " " ++ wName k ++ concatMap (\x -> "[" ++ show x ++ "]") wDims ++ " = {"]
               ++ initializer 4 wDims (U.toList wt)
-              ++ ["};", "static const int64_t " ++ bName k ++ "[" ++ show (U.length b) ++ "] = { /* bias << " ++ show frac ++ " */"]
+              ++ ["};", "static const FIXFOLD_FLASH int64_t " ++ bName k ++ "[" ++ show (U.length b) ++ "] = { /* bias << " ++ show frac ++ " */"]
               ++ wrapWith "LL" 4 (shifted b)
               ++ ["};"]
 
     -- one fixfold_* call per operator, from x to y
     call k op x y = case op of
       QDense (QLayer i o a _ _) ->
-        "fixfold_dense(" ++ args [x, y, "&" ++ wName k ++ "[0][0]", bName k, show i, show o, fracM, bitsArg, actArgs a] ++ ");"
+        "fixfold_dense(" ++ args [x, show vb, y, show ob, "&" ++ wName k ++ "[0][0]", bName k, show i, show o, fracM, bitsArg, actArgs a, a32] ++ ");"
       QConvOp (QConv c h w o kk p a _ _) ->
-        "fixfold_conv2d(" ++ args [x, y, "&" ++ wName k ++ "[0][0][0][0]", bName k, show c, show h, show w, show o, show kk, show p, fracM, bitsArg, actArgs a, if p > 0 then padName else "0", accName] ++ ");"
-      QPool c h w kk -> "fixfold_maxpool(" ++ args [x, y, show c, show h, show w, show kk] ++ ");"
+        "fixfold_conv2d(" ++ args [x, show vb, y, show ob, "&" ++ wName k ++ "[0][0][0][0]", bName k, show c, show h, show w, show o, show kk, show p, fracM, bitsArg, actArgs a, if p > 0 then padName else "0", a32, if acc32 fmt op then acc32Name else "0", if acc32 fmt op then "0" else acc64Name] ++ ");"
+      QPool c h w kk -> "fixfold_maxpool(" ++ args [x, show (if k == 0 then vb else outBytes fmt ops (k - 1)), y, show ob, show c, show h, show w, show kk] ++ ");"
       where
         args = intercalate ", "
+        ob = outBytes fmt ops k
+        a32 = if acc32 fmt op then "1" else "0"
         bitsArg = if k == lastMac then "16" else up ++ "_BITS"
     fracM = up ++ "_FRAC"
     padName = name ++ "_pad"
-    accName = name ++ "_acc"
+    bufName a = name ++ "_buf" ++ show a
+    acc32Name = name ++ "_acc32"
+    acc64Name = name ++ "_acc64"
 
     forwardCode =
       unlines $
         [ "/* scratch of fixfold_conv2d: the zero-padded input of the largest padded layer */"
         | padSize > 0
         ]
-          ++ ["static int16_t " ++ padName ++ "[" ++ show padSize ++ "];" | padSize > 0]
-          ++ ["/* scratch of fixfold_conv2d: the accumulators of one output row */" | accSize > 0]
-          ++ ["static int64_t " ++ accName ++ "[" ++ show accSize ++ "];" | accSize > 0]
-          ++ ["" | accSize > 0]
-          ++ [ "void " ++ name ++ "_forward(const int16_t *in, int16_t *out)"
+          ++ ["static " ++ vt ++ " " ++ padName ++ "[" ++ show padSize ++ "];" | padSize > 0]
+          ++ ["/* scratch of fixfold_conv2d: the accumulators of one output row (int32_t where the sums fit) */" | acc32Size + acc64Size > 0]
+          ++ ["#if FIXFOLD_CONV_DIRECT /* (unused) */" | acc32Size + acc64Size > 0]
+          ++ ["#define " ++ acc32Name ++ " 0" | acc32Size > 0]
+          ++ ["#define " ++ acc64Name ++ " 0" | acc64Size > 0]
+          ++ ["#else" | acc32Size + acc64Size > 0]
+          ++ ["static int32_t " ++ acc32Name ++ "[" ++ show acc32Size ++ "];" | acc32Size > 0]
+          ++ ["static int64_t " ++ acc64Name ++ "[" ++ show acc64Size ++ "];" | acc64Size > 0]
+          ++ ["#endif" | acc32Size + acc64Size > 0]
+          ++ ["" | acc32Size + acc64Size > 0]
+          ++ ["/* intermediate values: operator k writes buffer k % 2 */" | not (null bufs)]
+          ++ ["static " ++ t ++ " " ++ bufName a ++ "[" ++ show n ++ "];" | (a, (t, n)) <- zip [0 :: Int ..] bufs]
+          ++ ["" | not (null bufs)]
+          ++ [ "void " ++ name ++ "_forward(const " ++ valT ++ " *in, int16_t *out)"
              , "{"
              ]
-          ++ ["    static int16_t buf[2][" ++ show bufSize ++ "];" | length ops > 1]
           ++ concat
             [ ["    /* " ++ show k ++ ": " ++ describe op ++ " */", "    " ++ call k op (src k) (dst k)]
             | (k, op) <- numbered
@@ -316,8 +430,8 @@ renderC name sourceName fmt@(Fmt bits frac) ops = [(name ++ ".h", header), (name
              ]
       where
         lastK = length ops - 1
-        src k = if k == 0 then "in" else "buf[" ++ show ((k - 1) `mod` 2) ++ "]"
-        dst k = if k == lastK then "out" else "buf[" ++ show (k `mod` 2) ++ "]"
+        src k = if k == 0 then "in" else bufName ((k - 1) `mod` 2)
+        dst k = if k == lastK then "out" else bufName (k `mod` 2)
 
 -- | One line per operator, for the comments.
 describe :: QOp -> String

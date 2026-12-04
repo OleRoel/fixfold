@@ -52,7 +52,7 @@ CLASH_EXTS = BinaryLiterals ConstraintKinds DataKinds DeriveAnyClass DeriveGener
              TemplateHaskell TupleSections TypeApplications TypeFamilies TypeOperators
 GHC_CLASH = cd clash && cabal exec -v0 -- ghc -O1 -Wall $(addprefix -X,$(CLASH_EXTS))
 
-.PHONY: help build test example-vhdl generate gen-vhdl measure measure-avalon golden golden-avalon colour-test c-test c-install-test check-core check-model ref-check ref-check-bits bits-test inspect inspect-all clean
+.PHONY: help build test example-vhdl generate gen-vhdl measure measure-avalon golden golden-avalon colour-test c-test c-avr-test c-install-test check-core check-model ref-check ref-check-bits bits-test inspect inspect-all clean
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | sort | awk 'BEGIN {FS = ":.*?## "}; {printf "\033[36m%-30s\033[0m %s\n", $$1, $$2}'
@@ -159,7 +159,7 @@ ref-check: build $(addprefix $(TM_DIR)/golden_,$(addsuffix .txt,$(TM_RANDOM))) $
 # Narrower formats (fixfold check/golden --bits B --frac F): per model and BITS:FRAC, the golden file's
 # inputs narrowed to the format, the reference model's golden file on them (always made anew, into
 # build/bits), then the numpy integer model against it. Q4.4 and Q5.3 saturate inside the networks.
-REF_FORMATS = 8:4 8:3 12:6
+REF_FORMATS = 8:4 8:3 12:6 16:12
 
 ref-check-bits: build $(addprefix $(TM_DIR)/golden_,$(addsuffix .txt,$(TM_RANDOM))) $(CNN_GOLDEN) ## ref-check in the formats REF_FORMATS (BITS:FRAC; --bits, docs/formats.md)
 	@mkdir -p build/bits
@@ -214,10 +214,12 @@ C_MODELS = $(foreach m,c1 c2 l18 l32,$(m):$(TM_DIR)/$(m).onnx:$(TM_DIR)/golden_$
            mlp:$(MLP_ONNX):$(MLP_GOLDEN) \
            $(foreach m,leaky3 sigmoid tanh,$(m):$(TM_DIR)/$(m).onnx:$(TM_DIR)/golden_$(m).txt) \
            $(C_MODELS_BITS)
-# narrower formats: golden files of ref-check-bits (Q4.4: the MNIST networks, padding and crop,
-# LeakyReLU and a table; Q5.3: a CNN)
+# other formats: golden files of ref-check-bits (Q4.4: the MNIST networks, padding and crop,
+# LeakyReLU and a table; Q5.3: a CNN; the MNIST MLP in Q4.12: dense layers whose sums need int64,
+# as the convolutions of the MNIST CNN in Q8.8)
 C_MODELS_BITS = $(foreach m,mnist_mlp mnist_cnn c2 leaky3 sigmoid,$(m)_q44:$(call tm_onnx,$(m)):build/bits/golden_$(m)_8-4.txt) \
-                l18_q53:$(TM_DIR)/l18.onnx:build/bits/golden_l18_8-3.txt
+                l18_q53:$(TM_DIR)/l18.onnx:build/bits/golden_l18_8-3.txt \
+                mnist_mlp_q412:$(MODELS_DIR)/mnist_mlp.onnx:build/bits/golden_mnist_mlp_16-12.txt
 tm_onnx = $(if $(filter mnist_%,$(1)),$(MODELS_DIR)/$(1).onnx,$(TM_DIR)/$(1).onnx)
 CC       ?= cc
 CROSS_CC ?= $(firstword $(shell command -v aarch64-none-linux-gnu-gcc aarch64-linux-gnu-gcc 2>/dev/null))
@@ -234,6 +236,30 @@ c-test: build ref-check ref-check-bits ## Generated C (fixfold c) against golden
 	  RUN="$(RUN)" CC="$(CC)" CXX="$(if $(CXX_FOUND),$(CXX))" CROSS_CC="$(CROSS_CC)" QEMU="$(QEMU)" tests/c/run.sh $$n $$m $$g $(C_DIR) || fail=1; \
 	done; \
 	if [ $$fail = 0 ]; then echo "c-test: PASS"; else echo "c-test: FAIL"; exit 1; fi
+
+# The generated C on an AVR (tests/c/avr): avr-gcc and libsimavr in a container (AVR_IMAGE, built
+# from tests/c/avr/Containerfile on first use), 16 MHz, Timer1 cycle counts. Models that fit the
+# ATmega2560's 8 KB of RAM: the MNIST CNN in Q4.4 (int8_t), c2 and l18 in 8 bits, c1 and c2 in
+# 16 bits. Each entry is name:model:golden file.
+AVR_IMAGE ?= localhost/fixfold-avr
+AVR_MCU   ?= atmega2560
+AVR_ARCH   = $(if $(filter aarch64 arm64,$(shell uname -m)),arm64,amd64)
+C_AVR_MODELS = mnist_cnn_q44:$(MODELS_DIR)/mnist_cnn.onnx:build/bits/golden_mnist_cnn_8-4.txt \
+               c2_q44:$(TM_DIR)/c2.onnx:build/bits/golden_c2_8-4.txt \
+               l18_q53:$(TM_DIR)/l18.onnx:build/bits/golden_l18_8-3.txt \
+               $(foreach m,c1 c2,$(m):$(TM_DIR)/$(m).onnx:$(TM_DIR)/golden_$(m).txt)
+
+c-avr-test: build ref-check ref-check-bits ## Generated C on an AVR (AVR_MCU, default atmega2560) in simavr, against golden files (podman)
+	@command -v $(PODMAN) > /dev/null || { echo "c-avr-test: needs $(PODMAN)"; exit 1; }
+	@$(PODMAN) image exists $(AVR_IMAGE) || $(PODMAN) build --arch $(AVR_ARCH) -t $(AVR_IMAGE) tests/c/avr
+	@mkdir -p $(C_DIR)/avr
+	@$(PODMAN) run --rm -v $(abspath tests/c/avr):/t:ro,Z -v $(abspath $(C_DIR)/avr):/w:Z $(AVR_IMAGE) \
+	  gcc -O2 -Wall -Wextra -Werror -o /w/sim /t/sim.c -lsimavr -lelf
+	@fail=0; for e in $(C_AVR_MODELS); do \
+	  n=$${e%%:*}; r=$${e#*:}; m=$${r%%:*}; g=$${r#*:}; \
+	  RUN="$(RUN)" PODMAN="$(PODMAN)" AVR_IMAGE="$(AVR_IMAGE)" tests/c/avr/run.sh $$n $$m $$g $(C_DIR)/avr $(AVR_MCU) || fail=1; \
+	done; \
+	if [ $$fail = 0 ]; then echo "c-avr-test: PASS"; else echo "c-avr-test: FAIL"; exit 1; fi
 
 # The install steps on a fresh Raspberry Pi (tests/c/install.sh): what c-test generated plus
 # tests/c/check.c, no GHC, built with Debian's own gcc in an arm64 container per release.
