@@ -59,6 +59,34 @@ Options:
 - `-w FILE`: writes one frame (raw YUYV) and exits. `-r FILE` classifies it again, e.g. on
   another machine or after a change to `digit.c`.
 
+## Test bench: digits on a phone
+
+`phone_bench.py` (Python's standard library only) shows MNIST digits on a phone held or propped
+in front of the webcam, like SiliconBrain's iPad bench:
+
+```sh
+python3 examples/pi_webcam/phone_bench.py                       # the 18 digits of the golden file
+python3 examples/pi_webcam/phone_bench.py --mnist mnist_test.csv --n 100 --camera /dev/video0
+```
+
+- **On the phone:** open `http://<this machine>:8765/` (the port must be open in the firewall).
+  - The page starts with an alignment square. Use the buttons to set its size and position;
+    they are stored in the phone's browser. "done" hides the buttons, a tap in the top left
+    corner brings them back.
+  - "next" shows the next digit, black on white, shifted and scaled at random as on
+    SiliconBrain's bench (`--plain`: neither).
+- **With `--camera`:** the bench also runs `pi_webcam`. `http://localhost:8765/view` shows the
+  camera's region (what the network looks at) and the last result: aim the camera so that the
+  phone's square fills the region. "start run" then measures every digit:
+  1. it shows the digit and waits until the phone reports it on screen;
+  2. it waits 0.5 s for the camera's delay;
+  3. it takes 5 results of `pi_webcam`.
+
+  It writes `build/pi_webcam/bench.csv` and a summary (right by majority, per frame, unsure, no
+  digit, by scale).
+- **Phone settings:** turn off auto-lock and automatic brightness, and set the brightness high.
+  Over plain HTTP the browser does not keep the screen on.
+
 ## How it works
 
 `pi_webcam.c` reads the camera with V4L2, in YUYV (YUV 4:2:2), which almost all USB webcams
