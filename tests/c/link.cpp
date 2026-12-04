@@ -44,7 +44,19 @@ int main(int argc, char **argv)
         x[i] = static_cast<net_value>(v);
     }
     if (!(f >> key) || key != "out") return malformed(argv[1]);
+#ifdef NET_ROWS // streamed (fixfold c --stream): rows [C][W] of x [C][H][W]
+    static net_value row[NET_CHANNELS * NET_COLS];
+    for (int r = 0; r < NET_ROWS; r++) {
+        for (int c = 0; c < NET_CHANNELS; c++)
+            for (int i = 0; i < NET_COLS; i++) row[c * NET_COLS + i] = x[(c * NET_ROWS + r) * NET_COLS + i];
+        if (net_row(row, y) != (r == NET_ROWS - 1)) {
+            std::printf("net_row reported the end at the wrong row (%d)\n", r);
+            return 1;
+        }
+    }
+#else
     net_forward(x, y);
+#endif
     for (int o = 0; o < NET_OUTPUTS; o++) {
         int e;
         if (!(f >> e)) return malformed(argv[1]);

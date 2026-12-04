@@ -46,8 +46,9 @@ That is a compile error, not a simulation bug.
   inference (1,223 cycles at 100 MHz), 10,000 of 10,000 test images bit-exact against the C
   reference. Camera benchmark 98.9 %.
 - Generated C: nine test networks bit-exact on x86-64 and aarch64 (16-bit and narrower formats),
-  also built with Debian's own gcc on arm64; on an 8-bit AVR (ATmega2560 at 16 MHz, simulated) the
-  MNIST CNN in Q4.4 takes 0.33 s per inference with 5.5 KB of weights in flash and 7.7 KB of RAM.
+  also built with Debian's own gcc on arm64; on an 8-bit AVR at 16 MHz (simulated) the MNIST CNN in
+  Q4.4 takes 0.33 s per inference with 5.5 KB of weights in flash, and streamed row by row
+  (`--stream`) it fits an Arduino Uno's ATmega328P: 0.35 s, about 1.2 KB of its 2 KB of RAM.
 
 **Scope and limits.** Supported: Gemm, MatMul, Add (as bias), Relu, LeakyRelu (alpha 2^-k),
 Sigmoid, Tanh, Conv (with padding), MaxPool, Flatten, Reshape, Identity, Dropout, and a final
@@ -79,9 +80,10 @@ make check-model # importer + quantization of the MNIST MLP and its ONNX variant
 make ref-check  # every test model's golden file against an independent numpy integer model
 cabal run fixfold -- golden MODEL.onnx GOLDEN.txt --out FILE   # golden file of the reference model (also CNNs)
 cabal run fixfold -- c MODEL.onnx --out DIR   # the network in C for processors: DIR/net.c, net.h, fixfold_ops.h (Gen.C)
+cabal run fixfold -- c MODEL.onnx --stream    # ... fed row by row, a few rows per layer in RAM (microcontrollers)
 make c-test     # generated C against golden files, native and aarch64 under QEMU (~10 s)
 make c-install-test # the install steps on a fresh arm64 Debian (trixie, bookworm) in podman (~3 min)
-make c-avr-test # generated C on an ATmega2560 in simavr (avr-gcc in podman; ~1 min, the first run builds the image)
+make c-avr-test # generated C on an ATmega2560, streamed on an ATmega328P, in simavr (avr-gcc in podman; ~1 min)
 make golden     # simulate the generated design against golden vectors (make golden-avalon: over the bus)
 make measure    # cycle counts of a generated CNN by simulation (generate runs it, and measure-avalon)
 make colour-test # colour input + Conv padding: test models, independent references, golden + golden-avalon (~3 min)

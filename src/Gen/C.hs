@@ -29,7 +29,13 @@
 -- The shapes are compile-time constants and the weights @static const@
 -- arrays, so there is no parser, heap or size limit on the target. The
 -- intermediate values live in static buffers: one call at a time.
-module Gen.C (renderC, cNameProblem, cTooLarge, cFootprint, opsFile) where
+--
+-- Streamed ('renderC' with @stream@, @fixfold c --stream@): @int NAME_row (const
+-- NAME_value *row, int16_t *out)@ and @NAME_reset@ instead of NAME_forward; the
+-- image arrives row by row, and each layer keeps only the rows it needs (a
+-- window of K rows per convolution, one row per pooling, the partial sums of
+-- the first dense layer), for microcontrollers with little RAM.
+module Gen.C (renderC, cNameProblem, cTooLarge, cFootprint, streamProblem, opsFile) where
 
 import Data.Bits (xor)
 import Data.Char (isAscii, isAsciiLower, isDigit, isPrint, ord, toUpper)
@@ -200,10 +206,70 @@ scratch fmt ops =
   where
     convs = [cv | QConvOp cv <- ops]
 
+-- | Why a network cannot be streamed (@fixfold c --stream@), if it cannot: it
+-- must start with a convolution or pooling (an image, fed row by row) and end
+-- in dense layers, the first of which takes the rows of the last image layer.
+streamProblem :: [QOp] -> Maybe String
+streamProblem ops = case ops of
+  [] -> Just "--stream: the network has no operators"
+  QDense _ : _ -> Just "--stream needs a convolution or pooling first (the input of a dense network has no rows)"
+  _ | null (dropWhile (not . isDense) ops) -> Just "--stream needs a dense layer after the convolutions"
+    | otherwise -> Nothing
+  where
+    isDense op = case op of QDense _ -> True; _ -> False
+
+-- | The image shape [C][H][W] of the input of operator k of a streamed network (a dense layer:
+-- the output of the operator before it), and of its output (convolutions and pooling).
+streamIn, streamOut :: [QOp] -> Int -> (Int, Int, Int)
+streamIn ops k = case ops !! k of
+  QConvOp cv -> (qcC cv, qcH cv, qcW cv)
+  QPool c h w _ -> (c, h, w)
+  QDense _ -> streamOut ops (k - 1)
+streamOut ops k = case ops !! k of
+  QConvOp cv -> (qcO cv, convOutH cv, convOutW cv)
+  QPool c h w kk -> (c, h `div` kk, w `div` kk)
+  QDense l -> (qOut l, 1, 1)
+
+-- | The static arrays of a streamed network (C type, elements, what): per convolution its window
+-- of K rows, the shared output row of the convolutions, per pooling one output row, the partial
+-- sums of the first dense layer, the buffers of the dense layers after it, the outputs (the last
+-- input rows may only feed rows that pooling drops: the outputs can be ready before them).
+streamArrays :: Fmt -> [QOp] -> [(String, Int, String)]
+streamArrays fmt ops =
+  [ (vt, c * kk * (w + 2 * p), "window " ++ show k) | (k, QConvOp (QConv c _ w _ kk p _ _ _)) <- rowOps ]
+    ++ [ (rowT, rowN, "convrow") | rowBytes > 0 ]
+    ++ [ (bytesType (outBytes fmt ops k), c * (w `div` kk), "pool " ++ show k) | (k, QPool c _ w kk) <- rowOps ]
+    ++ [ (if acc32 fmt (ops !! sd) then "int32_t" else "int64_t", qOpOut (ops !! sd), "sums") ]
+    ++ [ (vt, n, "tail " ++ show a) | (a, n) <- tailBufs ]
+    ++ [ ("int16_t", qOpOut (last ops), "result") ]
+  where
+    vt = valueType fmt
+    sd = length (takeWhile (\op -> case op of QDense _ -> False; _ -> True) ops)
+    rowOps = take sd (zip [0 ..] ops)
+    bytesType b = if b == 1 then "int8_t" else "int16_t"
+    rowBytes = maximum (0 : [o * convOutW cv * outBytes fmt ops k | (k, QConvOp cv@(QConv {qcO = o})) <- rowOps])
+    (rowT, rowN)
+      | or [outBytes fmt ops k == 2 | (k, QConvOp _) <- rowOps] || valueBytes fmt == 2 = ("int16_t", (rowBytes + 1) `div` 2)
+      | otherwise = (vt, rowBytes)
+    -- the dense layers after the first: operator j (sd <= j < last) writes tail buffer (j - sd) mod 2
+    tailBufs =
+      [ (a, maximum ns)
+      | a <- [0, 1 :: Int]
+      , let ns = [qOpOut (ops !! j) | j <- [sd .. length ops - 2], (j - sd) `mod` 2 == a]
+      , not (null ns) ]
+
 -- | What a network takes on the target, in bytes: (constants: weights, biases, tables;
--- static buffers and scratch of NAME_forward; the caller's input and output arrays).
-cFootprint :: Fmt -> [QOp] -> (Int, Int, Int)
-cFootprint fmt ops = (consts, statics, io)
+-- static buffers and scratch of NAME_forward, or of NAME_row when streamed; the caller's input
+-- (one row when streamed) and output arrays).
+cFootprint :: Bool -> Fmt -> [QOp] -> (Int, Int, Int)
+cFootprint True fmt ops = (consts, statics, io)
+  where
+    (consts, _, _) = cFootprint False fmt ops
+    (_, acc32N, acc64N) = scratch fmt ops
+    statics = sum [n * typeBytes t | (t, n, _) <- streamArrays fmt ops] + acc32N * 4 + acc64N * 8
+    io = let (c, _, w) = streamIn ops 0 in c * w * valueBytes fmt + qOpOut (last ops) * 2
+    typeBytes t = case t of "int8_t" -> 1; "int16_t" -> 2; "int32_t" -> 4; _ -> 8
+cFootprint False fmt ops = (consts, statics, io)
   where
     vb = valueBytes fmt
     consts =
@@ -226,8 +292,11 @@ opActs _ = []
 -- name, for the comments). Values of the format's B bits, stored in int8_t
 -- (B <= 8) or int16_t; the last operator with multipliers saturates to 16 bits
 -- ('Gen.Quant.forwardNet'), its outputs and all after it are int16_t.
-renderC :: String -> String -> Fmt -> [QOp] -> [(FilePath, String)]
-renderC name sourceName fmt@(Fmt bits frac) ops = [(name ++ ".h", header), (name ++ ".c", body), (opsFile, opsWritten)]
+--
+-- @stream@ (the network passes 'streamProblem'): NAME_row instead of
+-- NAME_forward, the image fed row by row, with a few rows per layer in RAM.
+renderC :: Bool -> String -> String -> Fmt -> [QOp] -> [(FilePath, String)]
+renderC stream name sourceName fmt@(Fmt bits frac) ops = [(name ++ ".h", header), (name ++ ".c", body), (opsFile, opsWritten)]
   where
     -- ASCII only in the comments: the files are written in the locale's encoding
     source = map (\c -> if isAscii c && isPrint c then c else '?') sourceName
@@ -251,8 +320,13 @@ renderC name sourceName fmt@(Fmt bits frac) ops = [(name ++ ".h", header), (name
     -- int and the object size must reach it (checked in NAME.c)
     arrays =
       [(qOut l * qIn l, vb) | QDense l <- ops] ++ [(qcO cv * qcC cv * qcK cv * qcK cv, vb) | QConvOp cv <- ops]
-        ++ [(n, if t == "int8_t" then 1 else 2) | (t, n) <- bufs] ++ [(padSize, vb), (nIn, vb), (nOut, 2)]
+        ++ (if stream
+              then [(n, tBytes t) | (t, n, _) <- streamArrays fmt ops] ++ [(rowC * rowW, vb), (nOut, 2)]
+              else [(n, tBytes t) | (t, n) <- bufs] ++ [(padSize, vb), (nIn, vb), (nOut, 2)])
         ++ [(1024, vb) | not (null tableActs)]
+    tBytes t = case t of "int8_t" -> 1; "int16_t" -> 2; "int32_t" -> 4; _ -> 8 :: Int
+    -- streamed: the input image [rowC][rowH][rowW]
+    (rowC, rowH, rowW) = streamIn ops 0
     maxElems = maximum (map fst arrays)
     maxBytes = maximum [n * b | (n, b) <- arrays]
 
@@ -267,14 +341,19 @@ renderC name sourceName fmt@(Fmt bits frac) ops = [(name ++ ".h", header), (name
         , " *"
         ]
           ++ [" *   " ++ describe op | op <- ops]
-          ++ [ " *"
-             , " * " ++ name ++ "_forward: " ++ show nIn ++ " raw " ++ qfmt ++ " inputs in ONNX's order (an image"
-             , " * channel-major: all of channel 0, then channel 1, ...) -> " ++ show nOut ++ " raw " ++ outFmt ++ " outputs;"
-             ]
+          ++ [" *"]
+          ++ (if stream
+                then [ " * " ++ name ++ "_row: the " ++ dims [rowC, rowH, rowW] ++ " input image, raw " ++ qfmt ++ " values, one row per call"
+                     , " * (" ++ show rowH ++ " rows; row y holds channel 0's values of image row y, then channel 1's, ...)"
+                     , " * -> " ++ show nOut ++ " raw " ++ outFmt ++ " outputs after the last row. A few rows per layer in RAM;"
+                     ]
+                else [ " * " ++ name ++ "_forward: " ++ show nIn ++ " raw " ++ qfmt ++ " inputs in ONNX's order (an image"
+                     , " * channel-major: all of channel 0, then channel 1, ...) -> " ++ show nOut ++ " raw " ++ outFmt ++ " outputs;"
+                     ])
           ++ [ " * the values are " ++ show bits ++ " bit wide, in " ++ vt ++ " (" ++ valT ++ "; inputs must be in that range),"
              | bits /= 16 ]
           ++ [ " * the outputs 16 bit, as the last layer saturates to 16 bits." | bits /= 16 ]
-          ++ [ " * In and out must not overlap. It uses static buffers: one call at a time. Build " ++ name ++ ".c as C,"
+          ++ [ " * In and out must not overlap. It uses static buffers: one network, one call at a time. Build " ++ name ++ ".c as C,"
              , " * with " ++ opsFile ++ " (the operators) in the same directory."
              , " */"
              , "#ifndef " ++ up ++ "_H"
@@ -295,8 +374,9 @@ renderC name sourceName fmt@(Fmt bits frac) ops = [(name ++ ".h", header), (name
              , "/* The type of an input value (" ++ show bits ++ " bits). */"
              , "typedef " ++ vt ++ " " ++ valT ++ ";"
              , ""
-             , "void " ++ name ++ "_forward(const " ++ valT ++ " *in, int16_t *out);"
-             , ""
+             ]
+          ++ (if stream then streamApi else ["void " ++ name ++ "_forward(const " ++ valT ++ " *in, int16_t *out);"])
+          ++ [ ""
              , "/* Index of the first maximal output (as the core's ARGMAX register). */"
              , "int " ++ name ++ "_argmax(const int16_t *out);"
              , ""
@@ -335,7 +415,9 @@ renderC name sourceName fmt@(Fmt bits frac) ops = [(name ++ ".h", header), (name
         ]
           ++ [tableCode | not (null tableActs)]
           ++ concatMap (uncurry constants) numbered
-          ++ [forwardCode]
+          ++ [accScratch]
+          ++ [if stream then streamCode else forwardCode]
+          ++ [argmaxCode]
 
     -- Sigmoid / Tanh: Gen.Quant.actTable (indexed by fixfold_tindex, Gen.Quant.actIndex)
     tableCode =
@@ -393,13 +475,10 @@ renderC name sourceName fmt@(Fmt bits frac) ops = [(name ++ ".h", header), (name
     acc32Name = name ++ "_acc32"
     acc64Name = name ++ "_acc64"
 
-    forwardCode =
+    -- fixfold_conv2d's row of sums (unused with FIXFOLD_CONV_DIRECT)
+    accScratch =
       unlines $
-        [ "/* scratch of fixfold_conv2d: the zero-padded input of the largest padded layer */"
-        | padSize > 0
-        ]
-          ++ ["static " ++ vt ++ " " ++ padName ++ "[" ++ show padSize ++ "];" | padSize > 0]
-          ++ ["/* scratch of fixfold_conv2d: the accumulators of one output row (int32_t where the sums fit) */" | acc32Size + acc64Size > 0]
+        ["/* scratch of fixfold_conv2d: the accumulators of one output row (int32_t where the sums fit) */" | acc32Size + acc64Size > 0]
           ++ ["#if FIXFOLD_CONV_DIRECT /* (unused) */" | acc32Size + acc64Size > 0]
           ++ ["#define " ++ acc32Name ++ " 0" | acc32Size > 0]
           ++ ["#define " ++ acc64Name ++ " 0" | acc64Size > 0]
@@ -407,7 +486,13 @@ renderC name sourceName fmt@(Fmt bits frac) ops = [(name ++ ".h", header), (name
           ++ ["static int32_t " ++ acc32Name ++ "[" ++ show acc32Size ++ "];" | acc32Size > 0]
           ++ ["static int64_t " ++ acc64Name ++ "[" ++ show acc64Size ++ "];" | acc64Size > 0]
           ++ ["#endif" | acc32Size + acc64Size > 0]
-          ++ ["" | acc32Size + acc64Size > 0]
+
+    forwardCode =
+      unlines $
+        [ "/* scratch of fixfold_conv2d: the zero-padded input of the largest padded layer */"
+        | padSize > 0
+        ]
+          ++ ["static " ++ vt ++ " " ++ padName ++ "[" ++ show padSize ++ "];" | padSize > 0]
           ++ ["/* intermediate values: operator k writes buffer k % 2 */" | not (null bufs)]
           ++ ["static " ++ t ++ " " ++ bufName a ++ "[" ++ show n ++ "];" | (a, (t, n)) <- zip [0 :: Int ..] bufs]
           ++ ["" | not (null bufs)]
@@ -418,9 +503,15 @@ renderC name sourceName fmt@(Fmt bits frac) ops = [(name ++ ".h", header), (name
             [ ["    /* " ++ show k ++ ": " ++ describe op ++ " */", "    " ++ call k op (src k) (dst k)]
             | (k, op) <- numbered
             ]
-          ++ [ "}"
-             , ""
-             , "int " ++ name ++ "_argmax(const int16_t *out)"
+          ++ [ "}" ]
+      where
+        lastK = length ops - 1
+        src k = if k == 0 then "in" else bufName ((k - 1) `mod` 2)
+        dst k = if k == lastK then "out" else bufName (k `mod` 2)
+
+    argmaxCode =
+      unlines
+             [ "int " ++ name ++ "_argmax(const int16_t *out)"
              , "{"
              , "    int k = 0;"
              , "    for (int o = 1; o < " ++ show nOut ++ "; o++)"
@@ -428,10 +519,129 @@ renderC name sourceName fmt@(Fmt bits frac) ops = [(name ++ ".h", header), (name
              , "    return k;"
              , "}"
              ]
+
+    -- NAME.h's declarations of a streamed network
+    streamApi =
+      [ "#define " ++ up ++ "_ROWS " ++ show rowH ++ " /* rows of the input image */"
+      , "#define " ++ up ++ "_COLS " ++ show rowW
+      , "#define " ++ up ++ "_CHANNELS " ++ show rowC
+      , ""
+      , "/* One row of the input image: " ++ up ++ "_CHANNELS * " ++ up ++ "_COLS values, channel 0's first. Returns 1"
+      , " * after the image's last row, with the outputs in out; else 0 (out untouched). The next"
+      , " * call starts the next image. */"
+      , "int " ++ name ++ "_row(const " ++ valT ++ " *row, int16_t *out);"
+      , ""
+      , "/* Forget a partly fed image (not needed between whole images). */"
+      , "void " ++ name ++ "_reset(void);"
+      ]
+
+    -- NAME_row: per operator a stage that takes one row ([C][W]) and passes its output rows on;
+    -- the first dense layer sums row by row, the dense layers after it run on whole vectors
+    streamCode =
+      unlines $
+        ["/* streaming state: a few rows per layer */"]
+          ++ ["static " ++ t ++ " " ++ arrName what ++ "[" ++ show n ++ "];" | (t, n, what) <- streamArrays fmt ops]
+          ++ ["static int " ++ rowsName ++ "; /* input rows of this image so far */", ""]
+          ++ concatMap stage (reverse [0 .. sd])
+          ++ [ "int " ++ name ++ "_row(const " ++ valT ++ " *row, int16_t *out)"
+             , "{"
+             , "    " ++ sName 0 ++ "(row);"
+             , "    if (++" ++ rowsName ++ " < " ++ show rowH ++ ") return 0;"
+             , "    " ++ rowsName ++ " = 0; /* the image's last row: the outputs are ready */"
+             , "    memcpy(out, " ++ arrName "result" ++ ", sizeof " ++ arrName "result" ++ ");"
+             , "    return 1;"
+             , "}"
+             , ""
+             , "void " ++ name ++ "_reset(void)"
+             , "{"
+             ]
+          ++ ["    " ++ c ++ " = 0;" | c <- rowsName : counters]
+          ++ ["    memset(" ++ arrName "sums" ++ ", 0, sizeof " ++ arrName "sums" ++ ");", "}"]
       where
+        arrName what = name ++ "_" ++ filter (/= ' ') what
+        rowsName = name ++ "_rows"
+        sName k = name ++ "_s" ++ show (k :: Int)
+        pushName k = name ++ "_push" ++ show k
+        nName k = name ++ "_n" ++ show k
+        pName k = name ++ "_p" ++ show k
+        counters = concat [cs | k <- [0 .. sd], let cs = stageCounters k]
+        stageCounters k = case ops !! k of
+          QConvOp cv -> [pName k] ++ [nName k | qcP cv > 0]
+          _ -> [nName k]
+        next k = sName (k + 1)
+        inB k = if k == 0 then vb else outBytes fmt ops (k - 1)
+        stage k = case ops !! k of
+          QConvOp cv@(QConv c h w o kk p a _ _) ->
+            let wp = w + 2 * p
+                a32 = acc32 fmt (QConvOp cv)
+             in [ "/* " ++ show k ++ ": " ++ describe (ops !! k) ++ ": a window of " ++ show kk ++ " rows */"
+                , "static int " ++ pName k ++ ";" ]
+                  ++ ["static int " ++ nName k ++ ";" | p > 0]
+                  ++ [ "static void " ++ pushName k ++ "(const void *row)"
+                     , "{"
+                     , "    fixfold_win_push(" ++ intercalate ", " [arrName ("window " ++ show k), show (inB k), show c, show kk, show w, show p, "row"] ++ ");"
+                     , "    if (++" ++ pName k ++ " >= " ++ show kk ++ ") {"
+                     , "        fixfold_conv2d(" ++ intercalate ", "
+                         [ arrName ("window " ++ show k), show (inB k), arrName "convrow", show (outBytes fmt ops k), "&" ++ wName k ++ "[0][0][0][0]"
+                         , bName k, show c, show kk, show wp, show o, show kk, "0", fracM, bitsOf k, actArgs a, "0"
+                         , if a32 then "1" else "0", if a32 then acc32Name else "0", if a32 then "0" else acc64Name ] ++ ");"
+                     , "        " ++ next k ++ "(" ++ arrName "convrow" ++ ");"
+                     , "    }"
+                     , "    if (" ++ pName k ++ " == " ++ show (h + 2 * p) ++ ") " ++ pName k ++ " = 0;"
+                     , "}"
+                     , "static void " ++ sName k ++ "(const void *row)"
+                     , "{"
+                     ]
+                  ++ (if p > 0
+                        then [ "    if (" ++ nName k ++ "++ == 0) /* zero rows above the image */"
+                             , "        for (int i = 0; i < " ++ show p ++ "; i++) " ++ pushName k ++ "(0);"
+                             , "    " ++ pushName k ++ "(row);"
+                             , "    if (" ++ nName k ++ " == " ++ show h ++ ") { /* and below */"
+                             , "        " ++ nName k ++ " = 0;"
+                             , "        for (int i = 0; i < " ++ show p ++ "; i++) " ++ pushName k ++ "(0);"
+                             , "    }" ]
+                        else ["    " ++ pushName k ++ "(row);"])
+                  ++ ["}", ""]
+          QPool c h w kk ->
+            let pool = arrName ("pool " ++ show k)
+             in [ "/* " ++ show k ++ ": " ++ describe (ops !! k) ++ ": one output row */"
+                , "static int " ++ nName k ++ ";"
+                , "static void " ++ sName k ++ "(const void *row)"
+                , "{"
+                , "    const int r = " ++ nName k ++ "++;"
+                , "    if (r < " ++ show ((h `div` kk) * kk) ++ ") {"
+                , "        fixfold_pool_row(" ++ intercalate ", " ["row", show (inB k), pool, show (outBytes fmt ops k), "r % " ++ show kk ++ " == 0", show c, show w, show kk] ++ ");"
+                , "        if (r % " ++ show kk ++ " == " ++ show (kk - 1) ++ ") " ++ next k ++ "(" ++ pool ++ ");"
+                , "    }"
+                , "    if (" ++ nName k ++ " == " ++ show h ++ ") " ++ nName k ++ " = 0;"
+                , "}"
+                , "" ]
+          QDense (QLayer i o a _ _) ->
+            let (c, h, w) = streamIn ops k
+                a32 = acc32 fmt (ops !! k)
+                sums = arrName "sums"
+                accArgs = if a32 then ["1", sums, "0"] else ["0", "0", sums]
+                dstK = if k == lastK then arrName "result" else arrName ("tail " ++ show (0 :: Int))
+             in [ "/* " ++ show k ++ ": " ++ describe (ops !! k) ++ ": partial sums, row by row */"
+                , "static int " ++ nName k ++ ";"
+                , "static void " ++ sName k ++ "(const void *row)"
+                , "{"
+                , "    fixfold_dense_row(" ++ intercalate ", " ([ "row", show (inB k), "&" ++ wName k ++ "[0][0]", show i, show o, show h, show w, show c, nName k] ++ accArgs) ++ ");"
+                , "    if (++" ++ nName k ++ " == " ++ show h ++ ") { /* the image's last row */"
+                , "        " ++ nName k ++ " = 0;"
+                , "        fixfold_dense_fin(" ++ intercalate ", " ([dstK, show (outBytes fmt ops k), bName k, show o, fracM, bitsOf k, actArgs a, show vb] ++ accArgs) ++ ");"
+                ]
+                  ++ [ "        " ++ call j (ops !! j) (tailSrc j) (tailDst j) | j <- [k + 1 .. lastK] ]
+                  ++ [ "    }"
+                     , "}"
+                     , "" ]
         lastK = length ops - 1
-        src k = if k == 0 then "in" else bufName ((k - 1) `mod` 2)
-        dst k = if k == lastK then "out" else bufName (k `mod` 2)
+        tailSrc j = arrName ("tail " ++ show ((j - 1 - sd) `mod` 2))
+        tailDst j = if j == lastK then arrName "result" else arrName ("tail " ++ show ((j - sd) `mod` 2))
+        bitsOf k = if k == lastMac then "16" else up ++ "_BITS"
+
+    -- the first dense layer of a streamed network
+    sd = length (takeWhile (\op -> case op of QDense _ -> False; _ -> True) ops)
 
 -- | One line per operator, for the comments.
 describe :: QOp -> String

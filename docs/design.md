@@ -166,6 +166,18 @@ run.
   takes 20.3 M cycles, with the pragma 5.2 M, for 2 KB more flash.
 - `fixfold c` prints the memory a network takes: constants (flash on AVR), static buffers, and the
   caller's input and output.
+- **Streaming** (`fixfold c --stream`): `NAME_row(row, out)` instead of `NAME_forward`, the image fed
+  row by row (`[C][W]`; 1 after the last row, with the outputs). The same idea as the FPGA's
+  windows: a convolution keeps a window of K rows (`fixfold_win_push`; padding rows are zero rows,
+  border columns stay zero) and computes one output row on it with `fixfold_conv2d`; pooling keeps
+  one output row (`fixfold_pool_row`); the first dense layer sums row by row (`fixfold_dense_row`,
+  `fixfold_dense_fin`; the a32 bound covers every partial sum), the dense layers after it run on
+  vectors. All convolutions share one output row. The MNIST CNN in Q4.4 needs 932 bytes instead
+  of 6.9 KB (828 on AVR, without the row of sums of the vectorised order), and the caller one row
+  of 28 bytes instead of the 784-byte image. The last input rows may only feed rows that pooling
+  drops (MNIST: rows 26 and 27), so the outputs wait in `NAME_result` for the last row.
+  `NAME_reset` forgets a partly fed image. Networks must start with a convolution or pooling and
+  end in dense layers.
 - `fixfold_ops.h` carries a hash of itself; every `NAME.c` checks it at compile time, so a
   network builds only with the operators it was generated for.
 
@@ -182,7 +194,7 @@ not share fixfold's code:
 | Hardware | the generated design, simulated cycle by cycle, with and without stalls, against the golden file; cycle counts as generated | `make golden` |
 | Hardware over the bus | the Avalon wrapper with a host's bus sequence (packed and single writes, bus gaps, START while busy) | `make golden-avalon` |
 | C | the generated C, natively, from C++, and for aarch64 under QEMU; also with Debian's own gcc in fresh arm64 containers | `make c-test`, `make c-install-test` |
-| C on AVR | the generated C on an ATmega2560 at 16 MHz in simavr (avr-gcc, `-Os`), against the golden files; cycles per inference, flash and RAM | `make c-avr-test` |
+| C on AVR | the generated C on an ATmega2560 at 16 MHz in simavr (avr-gcc, `-Os`), against the golden files; streamed on an ATmega328P (Arduino Uno); cycles per inference, flash, RAM and stack (painted) | `make c-avr-test` |
 | Synthesis | Quartus alone: resources and timing at 100 MHz on the Agilex 5 | `make check-core` |
 
 Test models: two trained MNIST networks (`tests/models/`) and models with random weights made by
@@ -220,10 +232,21 @@ bit-exact):
 | l18 (3×18×18 colour CNN) | Q5.3 | 298 | 33.4 KB | 5.6 KB |
 | c1 (3×16×16, conv 3×3 pad 1) | Q8.8 | 228 | 46.3 KB | 6.2 KB |
 
-Flash and RAM include the test program and its golden vectors (the MNIST CNN's 23 input vectors
-are 18 KB of the flash); the network alone is what `fixfold c` prints (MNIST CNN in Q4.4: 5.5 KB
-of constants, 6.9 KB of buffers, 0.8 KB of input and output). About 27 cycles per MAC, most of it
-in the convolutions.
+Streamed (`--stream`) on an ATmega328P (Arduino Uno: 32 KB of flash, 2 KB of RAM), 6 golden
+vectors each:
+
+| Network | Format | ms per inference | Flash | RAM (static + stack) |
+|---|---|---|---|---|
+| MNIST CNN | Q4.4 | 354 | 19.1 KB | 1,114 + 88 B |
+| c2 | Q4.4 | 212 | 18.4 KB | 910 + 135 B |
+| l18 | Q5.3 | 297 | 16.9 KB | 1,024 + 182 B |
+| c1 | Q8.8 | 211 | 27.1 KB | 1,218 + 287 B |
+
+Flash and RAM include the test program (stdio, a UART) and its golden vectors (the MNIST CNN's
+23 input vectors are 18 KB of the ATmega2560's flash); the network alone is what `fixfold c`
+prints (MNIST CNN in Q4.4: 5.5 KB of constants; 6.9 KB of buffers and 0.8 KB of input and
+output, or streamed 0.9 KB and one row). About 27 cycles per MAC, most of it in the
+convolutions; streaming costs 8 % (moving the windows).
 
 **Choosing the Q format.** One format holds weights, biases, inputs and every layer's output, so
 choose `f` by the range of the values before each activation, not by the weights: a value
@@ -266,10 +289,8 @@ layer to 8 bits as well would give 85.5 % (MLP) and 79.3 % (CNN): the logits tie
 - One Q format for the whole network; post-training quantization only. Values narrower than
   16 bits (`--bits`) everywhere; network.qnet (`--qnet`, SiliconBrain's host tools) holds 16-bit
   networks only.
-- The C target computes layer by layer, with two buffers for the intermediate values: the 8-bit
-  MNIST CNN needs 6.9 KB of them (the first convolution's output alone 5.4 KB). That fits an
-  ATmega2560 (8 KB of RAM), not an ATmega328P (2 KB, Arduino Uno); for those, a streaming mode
-  (a few rows per layer, as the FPGA's windows) would be needed.
+- The C target's streaming mode needs convolutions or pooling first and dense layers at the end;
+  a dense network (an MLP) has no rows to stream, and its weights are the larger part anyway.
 - The Avalon wrapper takes at most 1024 inputs (a wider register map would be an interface
   change); the C target has no such limit.
 - Window shift registers, not line buffers: fine for small images, not for whole camera frames.

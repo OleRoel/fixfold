@@ -279,4 +279,92 @@ FIXFOLD_INLINE void fixfold_maxpool(const void *FIXFOLD_RESTRICT x, int xb, void
             }
 }
 
+/* ---- Streaming (fixfold c --stream): one image row at a time ----
+ * A row of a tensor [C][H][W] is [C][W]: row y holds x[c][y][.] for every c. Convolutions keep a
+ * window of K rows, pooling one output row, the first dense layer its partial sums: the RAM a
+ * network needs is a few rows per layer instead of whole tensors (as the FPGA's windows). */
+
+/* Window [C][K][W + 2P] of a convolution: the rows move up by one, row ([C][W] values of xb
+ * bytes; 0: a zero row, the padding above and below) becomes the last. The P border columns are
+ * never written, so they stay zero (the window is a zero-initialised static array). */
+FIXFOLD_INLINE void fixfold_win_push(void *FIXFOLD_RESTRICT win, int xb, int C, int K, int W, int P,
+                                     const void *FIXFOLD_RESTRICT row)
+{
+    const int Wp = W + 2 * P;
+    for (int c = 0; c < C; c++) {
+        char *w = (char *)win + (size_t)xb * (size_t)(c * K * Wp);
+        memmove(w, w + (size_t)xb * (size_t)Wp, (size_t)xb * (size_t)((K - 1) * Wp));
+        char *last = w + (size_t)xb * (size_t)((K - 1) * Wp + P);
+        if (row) memcpy(last, (const char *)row + (size_t)xb * (size_t)(c * W), (size_t)xb * (size_t)W);
+        else memset(last, 0, (size_t)xb * (size_t)W);
+    }
+}
+
+/* Max pooling K x K, stride K, row by row: row r (in [0, K * (H / K)), [C][W] of xb bytes) into
+ * acc ([C][W / K] of yb bytes); first: r % K == 0 (acc is overwritten). acc holds an output row
+ * after r % K == K - 1. Columns past the last full window are dropped. */
+FIXFOLD_INLINE void fixfold_pool_row(const void *FIXFOLD_RESTRICT row, int xb, void *FIXFOLD_RESTRICT acc, int yb,
+                                     int first, int C, int W, int K)
+{
+    const int Wo = W / K;
+    for (int c = 0; c < C; c++)
+        for (int ox = 0; ox < Wo; ox++) {
+            const int p = c * W + ox * K;
+            int32_t m = fixfold_get(row, p, xb);
+            for (int j = 1; j < K; j++) {
+                const int32_t v = fixfold_get(row, p + j, xb);
+                if (v > m) m = v;
+            }
+            const int q = c * Wo + ox;
+            if (first || m > fixfold_get(acc, q, yb)) fixfold_put(acc, q, yb, m);
+        }
+}
+
+/* Dense layer w[O][I] over an input [C][H][W] (I = C * H * W) that arrives row by row: row y
+ * ([C][W] of xb bytes) adds its products to the partial sums (acc32 if a32, else acc64; the bound
+ * of Gen.C holds for every partial sum too). */
+FIXFOLD_INLINE void fixfold_dense_row(const void *FIXFOLD_RESTRICT row, int xb, const FIXFOLD_FLASH void *w, int I,
+                                      int O, int H, int W, int C, int y, int a32, int32_t *FIXFOLD_RESTRICT acc32,
+                                      int64_t *FIXFOLD_RESTRICT acc64)
+{
+    for (int o = 0; o < O; o++) {
+        if (a32) {
+            int32_t s = 0;
+            for (int c = 0; c < C; c++) {
+                const int wi = o * I + (c * H + y) * W;
+                for (int x = 0; x < W; x++)
+                    s += fixfold_mul(fixfold_get(row, c * W + x, xb), fixfold_getc(w, wi + x, xb), xb);
+            }
+            acc32[o] += s;
+        } else {
+            int64_t s = 0;
+            for (int c = 0; c < C; c++) {
+                const int wi = o * I + (c * H + y) * W;
+                for (int x = 0; x < W; x++)
+                    s += fixfold_mul(fixfold_get(row, c * W + x, xb), fixfold_getc(w, wi + x, xb), xb);
+            }
+            acc64[o] += s;
+        }
+    }
+}
+
+/* The end of fixfold_dense_row's layer: y[o] = activation (saturateB ((b[o] + acc[o]) >> frac)),
+ * then the partial sums back to 0 for the next input. */
+FIXFOLD_INLINE void fixfold_dense_fin(void *FIXFOLD_RESTRICT y, int yb, const FIXFOLD_FLASH int64_t *b, int O,
+                                      int frac, int bits, int act, int leak, const FIXFOLD_FLASH void *table,
+                                      int tb, int a32, int32_t *FIXFOLD_RESTRICT acc32, int64_t *FIXFOLD_RESTRICT acc64)
+{
+    for (int o = 0; o < O; o++) {
+        int32_t r;
+        if (a32) {
+            r = fixfold_sat32((int32_t)b[o] + acc32[o], frac, bits);
+            acc32[o] = 0;
+        } else {
+            r = fixfold_sat(b[o] + acc64[o], frac, bits);
+            acc64[o] = 0;
+        }
+        fixfold_put(y, o, yb, fixfold_act(r, frac, act, leak, table, tb));
+    }
+}
+
 #endif /* FIXFOLD_OPS_H */

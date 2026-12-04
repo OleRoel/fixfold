@@ -214,6 +214,11 @@ C_MODELS = $(foreach m,c1 c2 l18 l32,$(m):$(TM_DIR)/$(m).onnx:$(TM_DIR)/golden_$
            mlp:$(MLP_ONNX):$(MLP_GOLDEN) \
            $(foreach m,leaky3 sigmoid tanh,$(m):$(TM_DIR)/$(m).onnx:$(TM_DIR)/golden_$(m).txt) \
            $(C_MODELS_BITS)
+# streamed (fixfold c --stream, NAME_row): the networks with convolutions, in 16 bits and narrower
+C_STREAM_MODELS = $(foreach m,c1 c2 c1_same l18 l32,$(m)_st:$(TM_DIR)/$(m).onnx:$(TM_DIR)/golden_$(m).txt) \
+                  cnn_st:$(CNN_ONNX):$(CNN_GOLDEN) \
+                  $(foreach m,mnist_cnn c2,$(m)_q44_st:$(call tm_onnx,$(m)):build/bits/golden_$(m)_8-4.txt) \
+                  l18_q53_st:$(TM_DIR)/l18.onnx:build/bits/golden_l18_8-3.txt
 # other formats: golden files of ref-check-bits (Q4.4: the MNIST networks, padding and crop,
 # LeakyReLU and a table; Q5.3: a CNN; the MNIST MLP in Q4.12: dense layers whose sums need int64,
 # as the convolutions of the MNIST CNN in Q8.8)
@@ -231,9 +236,10 @@ c-test: build ref-check ref-check-bits ## Generated C (fixfold c) against golden
 	@if [ -n "$(CROSS_CC)" ] && [ -n "$(QEMU)" ]; then echo "aarch64: $(CROSS_CC) under $(QEMU)"; \
 	else echo "aarch64: SKIPPED (CROSS_CC='$(CROSS_CC)' QEMU='$(QEMU)': set both to test on aarch64)"; fi
 	@if [ -n "$(CXX_FOUND)" ]; then echo "c++: $(CXX)"; else echo "c++: SKIPPED (CXX='$(CXX)' not found)"; fi
-	@mkdir -p $(C_DIR); fail=0; for e in $(C_MODELS); do \
+	@mkdir -p $(C_DIR); fail=0; for e in $(C_MODELS) $(C_STREAM_MODELS); do \
 	  n=$${e%%:*}; r=$${e#*:}; m=$${r%%:*}; g=$${r#*:}; \
-	  RUN="$(RUN)" CC="$(CC)" CXX="$(if $(CXX_FOUND),$(CXX))" CROSS_CC="$(CROSS_CC)" QEMU="$(QEMU)" tests/c/run.sh $$n $$m $$g $(C_DIR) || fail=1; \
+	  case $$n in *_st) a=--stream;; *) a=;; esac; \
+	  RUN="$(RUN)" CC="$(CC)" CXX="$(if $(CXX_FOUND),$(CXX))" CROSS_CC="$(CROSS_CC)" QEMU="$(QEMU)" tests/c/run.sh $$n $$m $$g $(C_DIR) $$a || fail=1; \
 	done; \
 	if [ $$fail = 0 ]; then echo "c-test: PASS"; else echo "c-test: FAIL"; exit 1; fi
 
@@ -248,6 +254,14 @@ C_AVR_MODELS = mnist_cnn_q44:$(MODELS_DIR)/mnist_cnn.onnx:build/bits/golden_mnis
                c2_q44:$(TM_DIR)/c2.onnx:build/bits/golden_c2_8-4.txt \
                l18_q53:$(TM_DIR)/l18.onnx:build/bits/golden_l18_8-3.txt \
                $(foreach m,c1 c2,$(m):$(TM_DIR)/$(m).onnx:$(TM_DIR)/golden_$(m).txt)
+# streamed (--stream) on the ATmega328P of an Arduino Uno (32 KB of flash, 2 KB of RAM): the first
+# AVR_UNO_VECTORS golden vectors only, as they go into flash too
+AVR_UNO     ?= atmega328p
+AVR_UNO_VECTORS = 6
+C_AVR_STREAM = mnist_cnn_q44_st:$(MODELS_DIR)/mnist_cnn.onnx:build/bits/golden_mnist_cnn_8-4.txt \
+               c2_q44_st:$(TM_DIR)/c2.onnx:build/bits/golden_c2_8-4.txt \
+               l18_q53_st:$(TM_DIR)/l18.onnx:build/bits/golden_l18_8-3.txt \
+               c1_st:$(TM_DIR)/c1.onnx:$(TM_DIR)/golden_c1.txt
 
 c-avr-test: build ref-check ref-check-bits ## Generated C on an AVR (AVR_MCU, default atmega2560) in simavr, against golden files (podman)
 	@command -v $(PODMAN) > /dev/null || { echo "c-avr-test: needs $(PODMAN)"; exit 1; }
@@ -258,6 +272,11 @@ c-avr-test: build ref-check ref-check-bits ## Generated C on an AVR (AVR_MCU, de
 	@fail=0; for e in $(C_AVR_MODELS); do \
 	  n=$${e%%:*}; r=$${e#*:}; m=$${r%%:*}; g=$${r#*:}; \
 	  RUN="$(RUN)" PODMAN="$(PODMAN)" AVR_IMAGE="$(AVR_IMAGE)" tests/c/avr/run.sh $$n $$m $$g $(C_DIR)/avr $(AVR_MCU) || fail=1; \
+	done; \
+	for e in $(C_AVR_STREAM); do \
+	  n=$${e%%:*}; r=$${e#*:}; m=$${r%%:*}; g=$${r#*:}; \
+	  RUN="$(RUN)" PODMAN="$(PODMAN)" AVR_IMAGE="$(AVR_IMAGE)" GOLDEN_MAX=$(AVR_UNO_VECTORS) \
+	    tests/c/avr/run.sh $$n $$m $$g $(C_DIR)/avr $(AVR_UNO) --stream || fail=1; \
 	done; \
 	if [ $$fail = 0 ]; then echo "c-avr-test: PASS"; else echo "c-avr-test: FAIL"; exit 1; fi
 

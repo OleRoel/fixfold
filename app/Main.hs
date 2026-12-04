@@ -32,7 +32,7 @@ import System.FilePath (takeFileName, (</>))
 import System.IO (hPutStrLn, stderr)
 import Text.Read (readMaybe)
 
-import Gen.C (cFootprint, cNameProblem, cTooLarge, renderC)
+import Gen.C (cFootprint, cNameProblem, cTooLarge, renderC, streamProblem)
 import Gen.Clash
 import Gen.Qnet (renderQnet)
 import Gen.Golden (Golden (..), Report (..), checkGolden, parseGolden, renderGolden)
@@ -47,7 +47,7 @@ usage =
     , "       fixfold check MODEL.onnx GOLDEN.txt [--frac F] [--bits B]"
     , "       fixfold golden MODEL.onnx INPUTS.txt [--frac F] [--bits B] [--out FILE]"
     , "       fixfold generate MODEL.onnx [--out DIR] [--frac F] [--in-beat N] [--pe P1,P2,..] [--simd S1,S2,..] [--name MODULE] [--top net|nncore] [--golden FILE] [--qnet]"
-    , "       fixfold c MODEL.onnx [--out DIR] [--frac F] [--bits B] [--name NAME]"
+    , "       fixfold c MODEL.onnx [--out DIR] [--frac F] [--bits B] [--name NAME] [--stream]"
     , ""
     , "check, golden, c, generate: --frac 8, --bits 16: values of B bits with F fractional bits, Q(B-F).F; the"
     , "          last layer with multipliers saturates to 16 bits (docs/formats.md, section 1)."
@@ -67,7 +67,9 @@ usage =
     , "          measuring runs 'make measure' in this directory and needs --name Net)"
     , ""
     , "c:        the network in C for processors (Gen.C): DIR/NAME.c and DIR/NAME.h, NAME_forward and"
-    , "          NAME_argmax; --out build/c, --frac 8, --name net (a-z first, then a-z, 0-9, _)"
+    , "          NAME_argmax; --out build/c, --frac 8, --name net (a-z first, then a-z, 0-9, _);"
+    , "          --stream: NAME_row instead of NAME_forward, the image fed row by row, a few rows"
+    , "          per layer in RAM (for microcontrollers: convolutions and pooling, then dense layers)"
     ]
 
 main :: IO ()
@@ -77,7 +79,7 @@ main = do
     ["inspect", path] -> readModel path >>= inspect
     "check" : path : gold : opts -> either die' (check path gold . fst) (goldArgs opts (q16 8, Nothing))
     "golden" : path : inputs : opts -> either die' (golden path inputs) (goldArgs opts (q16 8, Nothing))
-    "c" : path : opts -> either die' (genC path) (cArgs opts ("build/c", q16 8, "net"))
+    "c" : path : opts -> either die' (genC path) (cArgs opts ("build/c", q16 8, "net", False))
     "generate" : path : opts -> either die' (generate path) (genArgs opts (GenArgs "build/gen" (Opts 8 Nothing Nothing Nothing "Net" TopNet path Nothing Nothing 16) Nothing False))
     _ -> die' usage
   where
@@ -287,34 +289,37 @@ inspect m = do
       ATensor t -> "tensor" ++ show (tDims t)
       AOther -> "?"
 
-cArgs :: [String] -> (FilePath, Fmt, String) -> Either String (FilePath, Fmt, String)
-cArgs opts (out, f, name) = case opts of
-  [] -> maybe (Right (out, f, name)) Left (fmtProblem f)
-  "--out" : d : rest -> cArgs rest (d, f, name)
-  "--frac" : v : rest | Just n <- readMaybe v -> cArgs rest (out, f {fmtFrac = n}, name)
-  "--bits" : v : rest | Just n <- readMaybe v -> cArgs rest (out, f {fmtBits = n}, name)
+cArgs :: [String] -> (FilePath, Fmt, String, Bool) -> Either String (FilePath, Fmt, String, Bool)
+cArgs opts (out, f, name, st) = case opts of
+  [] -> maybe (Right (out, f, name, st)) Left (fmtProblem f)
+  "--out" : d : rest -> cArgs rest (d, f, name, st)
+  "--frac" : v : rest | Just n <- readMaybe v -> cArgs rest (out, f {fmtFrac = n}, name, st)
+  "--bits" : v : rest | Just n <- readMaybe v -> cArgs rest (out, f {fmtBits = n}, name, st)
+  "--stream" : rest -> cArgs rest (out, f, name, True)
   "--name" : v : rest
     | Just e <- cNameProblem v -> Left ("--name " ++ show v ++ ": " ++ e)
-    | otherwise -> cArgs rest (out, f, v)
+    | otherwise -> cArgs rest (out, f, v, st)
   a : _ -> Left ("unknown argument " ++ show a ++ "\n\n" ++ usage)
 
 -- | The network in C ('Gen.C'): DIR/NAME.c and DIR/NAME.h. No Clash, no
 -- simulation and no input limit (the 1024 inputs are nn_core's register map).
-genC :: FilePath -> (FilePath, Fmt, String) -> IO ()
-genC path (out, fmt, name) = do
+genC :: FilePath -> (FilePath, Fmt, String, Bool) -> IO ()
+genC path (out, fmt, name, stream) = do
   m <- readModel path
   case toNet (mGraph m) of
     Left err -> hPutStrLn stderr (path ++ ": " ++ err) >> exitFailure
     Right (ops, notes) -> do
       let q = quantizeNet fmt ops
-          files = renderC name (takeFileName path) fmt q
+          files = renderC stream name (takeFileName path) fmt q
       mapM_ (putStrLn . ("note: " ++)) notes
       forM_ (cTooLarge q) $ \e -> hPutStrLn stderr (path ++ ": " ++ e) >> exitFailure
+      when stream $ forM_ (streamProblem q) $ \e -> hPutStrLn stderr (path ++ ": " ++ e) >> exitFailure
       createDirectoryIfMissing True out
       forM_ files $ \(f, text) -> writeFile (out </> f) text
-      let (consts, statics, io) = cFootprint fmt q
+      let (consts, statics, io) = cFootprint stream fmt q
       putStrLn (fmtName fmt ++ ", network hash 0x" ++ showHex (netHashOps fmt q) ""
                 ++ ", " ++ show (case q of o : _ -> qOpIn o; [] -> 0) ++ " inputs")
       putStrLn ("memory: " ++ show consts ++ " bytes of constants (weights, biases, tables; flash on AVR), "
-                ++ show statics ++ " bytes of static buffers, " ++ show io ++ " bytes for the caller's input and output")
+                ++ show statics ++ " bytes of static buffers, " ++ show io ++ " bytes for the caller's input"
+                ++ (if stream then " row" else "") ++ " and output")
       putStrLn ("wrote " ++ intercalate ", " [out </> f | (f, _) <- files])
