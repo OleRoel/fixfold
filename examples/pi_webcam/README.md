@@ -70,6 +70,7 @@ python3 examples/pi_webcam/phone_bench.py --mnist mnist_test.csv --n 100 --camer
 ```
 
 - **On the phone:** open `http://<this machine>:8765/` (the port must be open in the firewall).
+  The bench prints the address as a QR code at the start, and `/view` shows it too.
   - The page starts with an alignment square. Use the buttons to set its size and position;
     they are stored in the phone's browser. "done" hides the buttons, a tap in the top left
     corner brings them back.
