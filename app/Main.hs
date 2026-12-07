@@ -9,10 +9,11 @@
 -- > fixfold golden MODEL.onnx INPUTS.txt [--frac F] [--bits B] [--out FILE]
 -- >                                    a golden file of the reference model on the
 -- >                                    input vectors of another golden file
--- > fixfold generate MODEL.onnx [--out DIR] [--frac F] [--in-beat N] [--pe P1,P2,..] [--simd S1,S2,..] [--name MODULE] [--top net|nncore] [--cycles L,T]
+-- > fixfold generate MODEL.onnx [--out DIR] [--frac F] [--in-beat N] [--pe P1,P2,..] [--simd S1,S2,..] [--name MODULE] [--top net|nncore] [--cycles L,T[,C]]
 -- >                                    write the Clash top level and ROM files (Gen.Clash);
 -- >                                    for a CNN, measure its cycle counts in simulation
--- >                                    (make measure) unless --cycles gives them
+-- >                                    (make measure, in a checkout of the repository)
+-- >                                    unless --cycles gives them
 -- > fixfold c MODEL.onnx [--out DIR] [--frac F] [--bits B] [--name NAME]
 -- >                                    write NAME.c and NAME.h, the network in C for
 -- >                                    processors (Gen.C), bit-exact with the reference
@@ -46,7 +47,7 @@ usage =
     [ "usage: fixfold inspect MODEL.onnx"
     , "       fixfold check MODEL.onnx GOLDEN.txt [--frac F] [--bits B]"
     , "       fixfold golden MODEL.onnx INPUTS.txt [--frac F] [--bits B] [--out FILE]"
-    , "       fixfold generate MODEL.onnx [--out DIR] [--frac F] [--in-beat N] [--pe P1,P2,..] [--simd S1,S2,..] [--name MODULE] [--top net|nncore] [--golden FILE] [--qnet]"
+    , "       fixfold generate MODEL.onnx [--out DIR] [--frac F] [--in-beat N] [--pe P1,P2,..] [--simd S1,S2,..] [--name MODULE] [--top net|nncore] [--golden FILE] [--qnet] [--cycles L,T[,C]]"
     , "       fixfold c MODEL.onnx [--out DIR] [--frac F] [--bits B] [--name NAME] [--stream]"
     , ""
     , "check, golden, c, generate: --frac 8, --bits 16: values of B bits with F fractional bits, Q(B-F).F; the"
@@ -63,8 +64,12 @@ usage =
     , "          cycles and lanes; outputs computed from its inputs unless its hash is the network's),"
     , "          --qnet (also DIR/network.qnet: the quantized network as text, read by SiliconBrain's"
     , "          host tools; src/Gen/Qnet.hs),"
-    , "          --cycles L,T (CNN: latency and cycles per vector, instead of measuring them;"
-    , "          measuring runs 'make measure' in this directory and needs --name Net)"
+    , "          --cycles L,T[,C] (CNN: latency, cycles per vector and, with --top nncore, the core's"
+    , "          CYCLES, instead of measuring them). Measuring runs 'make measure' (and with --top nncore"
+    , "          'make measure-avalon') in the current directory: it needs a checkout of the fixfold"
+    , "          repository (its Makefile and clash/tests), which the Hackage packages do not include,"
+    , "          and --name Net. Installed from Hackage: give the counts with --cycles, measured once"
+    , "          in a checkout"
     , ""
     , "c:        the network in C for processors (Gen.C): DIR/NAME.c and DIR/NAME.h, NAME_forward and"
     , "          NAME_argmax; --out build/c, --frac 8, --name net (a-z first, then a-z, 0-9, _);"
@@ -153,7 +158,7 @@ generate path (GenArgs out o0 gold qnet) = do
         (code, sout, serr) <- readProcessWithExitCode "make" ["-s", "--no-print-directory", "measure", "GEN_DIR=" ++ out] ""
         cyc <- case (code, [(l, t) | ["latency", ls, "throughput", ts] <- map words (lines sout), Just l <- [readMaybe ls], Just t <- [readMaybe ts]]) of
           (ExitSuccess, [c]) -> pure c
-          _ -> hPutStrLn stderr ("make measure failed:\n" ++ sout ++ serr) >> exitFailure
+          _ -> hPutStrLn stderr ("make measure failed:\n" ++ sout ++ serr ++ measureHint) >> exitFailure
         core <-
           if oTop o0 == TopNNCore
             then do
@@ -162,7 +167,7 @@ generate path (GenArgs out o0 gold qnet) = do
               (code', sout', serr') <- readProcessWithExitCode "make" ["-s", "--no-print-directory", "measure-avalon", "GEN_DIR=" ++ out] ""
               case (code', [c | ["cycles", cs] <- map words (lines sout'), Just c <- [readMaybe cs]]) of
                 (ExitSuccess, [c]) -> pure (Just c)
-                _ -> hPutStrLn stderr ("make measure-avalon failed:\n" ++ sout' ++ serr') >> exitFailure
+                _ -> hPutStrLn stderr ("make measure-avalon failed:\n" ++ sout' ++ serr' ++ measureHint) >> exitFailure
             else pure Nothing
         let o' = o0 {oCycles = Just cyc, oCoreCycles = core}
         g <- write o'
@@ -172,12 +177,16 @@ generate path (GenArgs out o0 gold qnet) = do
   forM_ (numberStages sts) $ \(k, st) -> putStrLn (describeStage k st)
   putStrLn (fmtName (optsFmt o) ++ ", network hash 0x" ++ showHex (netHashOps (optsFmt o) q) ""
             ++ ", throughput 1 vector / " ++ show (netThroughput o sts) ++ " cycles"
-            ++ ", latency " ++ show (netLatency o sts) ++ " cycles" ++ (if isCnn sts then " (measured)" else ""))
+            ++ ", latency " ++ show (netLatency o sts) ++ " cycles" ++ (if not (isCnn sts) then "" else if isNothing (oCycles o0) then " (measured)" else " (given with --cycles)"))
   putStrLn ("wrote " ++ (out </> (oModule o ++ ".hs")) ++ (if oTop o == TopNNCore then ", " ++ (out </> "NNCore.hs") else "")
             ++ " and " ++ show (2 * length (macFolds sts)) ++ " ROM files"
             ++ (if qnet then ", " ++ (out </> "network.qnet") else "")
             ++ maybe "" (const (", " ++ (out </> "golden.txt") ++ " (CYCLES " ++ show (coreCycles o sts) ++ ")")) goldOut)
   where
+    measureHint =
+      "\nMeasuring runs in the current directory and needs a checkout of the fixfold repository"
+        ++ " (its Makefile and clash/tests), which the Hackage packages do not include."
+        ++ " Run generate there, or give the counts with --cycles L,T[,C]."
     numberStages = go 0
       where
         go _ [] = []

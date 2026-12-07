@@ -11,3 +11,6 @@ First release.
 - Two targets from one integer model: a Clash streaming pipeline built from the blocks of
   fixfold-blocks, and a dependency-free C11 file. Both are bit-exact with the generator's
   reference model.
+- Known limitation: measuring a CNN's cycle counts (`generate` without `--cycles`) needs a
+  checkout of the repository; the Hackage packages do not include its Makefile and measurement
+  harness. Installed from Hackage, give the counts with `--cycles L,T[,C]`.

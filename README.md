@@ -101,6 +101,14 @@ onnxruntime; uv sets up `.venv` on first use). Optional: an aarch64 cross compil
 `qemu-aarch64` (`make c-test`), podman (`make c-install-test`, `make c-avr-test`, `make uno-camera-test`), Quartus
 (`make check-core`).
 
+**From Hackage** (`fixfold`, `fixfold-blocks`): the packages hold the generator, the blocks and
+their tests, not the repository's Makefile, test models and measurement harness. `fixfold
+generate` measures a CNN's cycle counts by simulation with `make measure` (and `make
+measure-avalon` for `--top nncore`), which runs in a checkout of this repository only.
+Installed from Hackage, measure them once in a checkout, or take them from an earlier `generate`
+of the same network and folds, and give them with `--cycles L,T[,C]` (latency, cycles per
+vector, the core's CYCLES). MLPs, `golden`, `check` and the C target need no measuring.
+
 Test models: `tests/models/` holds the trained MNIST CNN and MLP and the MLP's golden file
 (`tests/models/README.md`); `scripts/test_models.py` makes the rest into `build/models` (random
 weights: colour input, padding, LeakyReLU, Sigmoid, Tanh; the MLP's operator variants).
