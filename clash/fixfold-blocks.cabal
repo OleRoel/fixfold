@@ -35,9 +35,21 @@ flag dev
   default:     False
   manual:      True
 
+-- The dependencies (and their bounds) of every component, written once.
+common deps
+  build-depends:
+      base                      >= 4.20 && < 5
+    , clash-prelude             >= 1.10 && < 1.11
+    , ghc-typelits-extra        >= 0.5  && < 0.6
+    , ghc-typelits-knownnat     >= 0.8  && < 0.9
+    , ghc-typelits-natnormalise >= 0.9  && < 0.10
+    , filepath                  >= 1.4  && < 1.6
+    , template-haskell          >= 2.19 && < 2.23
+
 -- The extension set Clash itself enables by default, plus the type-level
 -- arithmetic plugins every module with Vec sizes needs.
 common clash
+  import:          deps
   default-language: Haskell2010
   default-extensions:
     BinaryLiterals ConstraintKinds DataKinds DeriveAnyClass DeriveGeneric
@@ -48,14 +60,6 @@ common clash
     -fplugin GHC.TypeLits.Normalise
     -fplugin GHC.TypeLits.KnownNat.Solver
     -fplugin GHC.TypeLits.Extra.Solver
-  build-depends:
-      base                      >= 4.20 && < 5
-    , clash-prelude             >= 1.10 && < 1.11
-    , ghc-typelits-extra        >= 0.5  && < 0.6
-    , ghc-typelits-knownnat     >= 0.8  && < 0.9
-    , ghc-typelits-natnormalise >= 0.9  && < 0.10
-    , filepath                  >= 1.4  && < 1.6
-    , template-haskell          >= 2.19 && < 2.23
 
 library
   import:          clash
@@ -83,17 +87,10 @@ test-suite blocks-test
 -- that `cabal exec` exposes exactly the packages the blocks need:
 --   cabal exec -- $(cabal list-bin clash) --vhdl -isrc examples/PassThrough.hs
 executable clash
+  import:           deps
   if !flag(dev)
     buildable: False
   main-is:          Clash.hs
   hs-source-dirs:   app
   default-language: Haskell2010
-  build-depends:
-      base                      >= 4.20 && < 5
-    , clash-ghc                 >= 1.10 && < 1.11
-    , clash-prelude             >= 1.10 && < 1.11
-    , ghc-typelits-extra        >= 0.5  && < 0.6
-    , ghc-typelits-knownnat     >= 0.8  && < 0.9
-    , ghc-typelits-natnormalise >= 0.9  && < 0.10
-    , filepath                  >= 1.4  && < 1.6
-    , template-haskell          >= 2.19 && < 2.23
+  build-depends:    clash-ghc >= 1.10 && < 1.11

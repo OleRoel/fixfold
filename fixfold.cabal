@@ -61,8 +61,8 @@ executable fixfold
   hs-source-dirs:   app
   default-language: GHC2021
   build-depends:
-      base >= 4.20 && < 5
-    , containers >= 0.6 && < 0.8
+      base
+    , containers
     , directory  >= 1.3 && < 1.4
     , filepath   >= 1.4 && < 1.6
     , fixfold
