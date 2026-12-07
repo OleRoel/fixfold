@@ -12,8 +12,7 @@
 -- > fixfold generate MODEL.onnx [--out DIR] [--frac F] [--in-beat N] [--pe P1,P2,..] [--simd S1,S2,..] [--name MODULE] [--top net|nncore] [--cycles L,T[,C]]
 -- >                                    write the Clash top level and ROM files (Gen.Clash);
 -- >                                    for a CNN, measure its cycle counts in simulation
--- >                                    (make measure, in a checkout of the repository)
--- >                                    unless --cycles gives them
+-- >                                    (app/Measure.hs) unless --cycles gives them
 -- > fixfold c MODEL.onnx [--out DIR] [--frac F] [--bits B] [--name NAME]
 -- >                                    write NAME.c and NAME.h, the network in C for
 -- >                                    processors (Gen.C), bit-exact with the reference
@@ -21,16 +20,14 @@ module Main (main) where
 
 import Control.Monad (forM_, when)
 import Data.Maybe (isNothing)
-import System.Process (readProcessWithExitCode)
-import System.Exit (ExitCode (..))
 import Data.List (intercalate)
 import qualified Data.Map.Strict as M
 import Numeric (showHex)
-import System.Directory (createDirectoryIfMissing)
+import System.Directory (createDirectoryIfMissing, makeAbsolute)
 import System.Environment (getArgs)
 import System.Exit (exitFailure)
 import System.FilePath (takeFileName, (</>))
-import System.IO (hPutStrLn, stderr)
+import System.IO (hFlush, hPutStrLn, stderr, stdout)
 import Text.Read (readMaybe)
 
 import Gen.C (cFootprint, cNameProblem, cTooLarge, renderC, streamProblem)
@@ -41,13 +38,15 @@ import Gen.Quant (Fmt (..), QConv (..), QLayer (..), QOp (..), fmtName, fmtProbl
 import Onnx.Chain (actName, toNet)
 import Onnx.Model
 
+import Measure (Blocks (..), defaultBlocks, describeBlocks, measureCore, measureNet)
+
 usage :: String
 usage =
   unlines
     [ "usage: fixfold inspect MODEL.onnx"
     , "       fixfold check MODEL.onnx GOLDEN.txt [--frac F] [--bits B]"
     , "       fixfold golden MODEL.onnx INPUTS.txt [--frac F] [--bits B] [--out FILE]"
-    , "       fixfold generate MODEL.onnx [--out DIR] [--frac F] [--in-beat N] [--pe P1,P2,..] [--simd S1,S2,..] [--name MODULE] [--top net|nncore] [--golden FILE] [--qnet] [--cycles L,T[,C]]"
+    , "       fixfold generate MODEL.onnx [--out DIR] [--frac F] [--in-beat N] [--pe P1,P2,..] [--simd S1,S2,..] [--name MODULE] [--top net|nncore] [--golden FILE] [--qnet] [--cycles L,T[,C]] [--blocks DIR]"
     , "       fixfold c MODEL.onnx [--out DIR] [--frac F] [--bits B] [--name NAME] [--stream]"
     , ""
     , "check, golden, c, generate: --frac 8, --bits 16: values of B bits with F fractional bits, Q(B-F).F; the"
@@ -65,11 +64,10 @@ usage =
     , "          --qnet (also DIR/network.qnet: the quantized network as text, read by SiliconBrain's"
     , "          host tools; src/Gen/Qnet.hs),"
     , "          --cycles L,T[,C] (CNN: latency, cycles per vector and, with --top nncore, the core's"
-    , "          CYCLES, instead of measuring them). Measuring runs 'make measure' (and with --top nncore"
-    , "          'make measure-avalon') in the current directory: it needs a checkout of the fixfold"
-    , "          repository (its Makefile and clash/tests), which the Hackage packages do not include,"
-    , "          and --name Net. Installed from Hackage: give the counts with --cycles, measured once"
-    , "          in a checkout"
+    , "          CYCLES, instead of measuring them). Measuring simulates the generated design in a"
+    , "          small cabal project in ~/.cache/fixfold (needs cabal and GHC; the first run builds"
+    , "          Clash), with fixfold-blocks from --blocks DIR, from ./clash in a checkout of the"
+    , "          fixfold repository, or else from Hackage"
     , ""
     , "c:        the network in C for processors (Gen.C): DIR/NAME.c and DIR/NAME.h, NAME_forward and"
     , "          NAME_argmax; --out build/c, --frac 8, --name net (a-z first, then a-z, 0-9, _);"
@@ -85,18 +83,19 @@ main = do
     "check" : path : gold : opts -> either die' (check path gold . fst) (goldArgs opts (q16 8, Nothing))
     "golden" : path : inputs : opts -> either die' (golden path inputs) (goldArgs opts (q16 8, Nothing))
     "c" : path : opts -> either die' (genC path) (cArgs opts ("build/c", q16 8, "net", False))
-    "generate" : path : opts -> either die' (generate path) (genArgs opts (GenArgs "build/gen" (Opts 8 Nothing Nothing Nothing "Net" TopNet path Nothing Nothing 16) Nothing False))
+    "generate" : path : opts -> either die' (generate path) (genArgs opts (GenArgs "build/gen" (Opts 8 Nothing Nothing Nothing "Net" TopNet path Nothing Nothing 16) Nothing False Nothing))
     _ -> die' usage
   where
     die' msg = hPutStrLn stderr msg >> exitFailure
 
--- | Output directory, options, golden file to copy (--golden), write network.qnet (--qnet).
-data GenArgs = GenArgs FilePath Opts (Maybe FilePath) Bool
+-- | Output directory, options, golden file to copy (--golden), write network.qnet (--qnet),
+-- fixfold-blocks source directory for measuring (--blocks).
+data GenArgs = GenArgs FilePath Opts (Maybe FilePath) Bool (Maybe FilePath)
 
 genArgs :: [String] -> GenArgs -> Either String GenArgs
-genArgs args ga@(GenArgs out o gold qn) = case args of
+genArgs args ga@(GenArgs out o gold qn bl) = case args of
   [] -> Right ga
-  "--out" : d : rest -> genArgs rest (GenArgs d o gold qn)
+  "--out" : d : rest -> genArgs rest (GenArgs d o gold qn bl)
   "--frac" : v : rest -> num v >>= \f -> next rest o {oFrac = f}
   "--bits" : v : rest -> num v >>= \b -> next rest o {oBits = b}
   "--in-beat" : v : rest -> num v >>= \n -> next rest o {oInBeat = Just n}
@@ -106,22 +105,23 @@ genArgs args ga@(GenArgs out o gold qn) = case args of
   "--top" : "nncore" : rest -> next rest o {oTop = TopNNCore}
   "--top" : v : _ -> Left ("--top must be net or nncore, not " ++ show v)
   "--name" : v : rest -> next rest o {oModule = v}
-  "--golden" : f : rest -> genArgs rest (GenArgs out o (Just f) qn)
-  "--qnet" : rest -> genArgs rest (GenArgs out o gold True)
+  "--golden" : f : rest -> genArgs rest (GenArgs out o (Just f) qn bl)
+  "--qnet" : rest -> genArgs rest (GenArgs out o gold True bl)
+  "--blocks" : d : rest -> genArgs rest (GenArgs out o gold qn (Just d))
   "--cycles" : v : rest -> case mapM num (splitOn ',' v) of
     Right [l, t] -> next rest o {oCycles = Just (l, t)}
     Right [l, t, c] -> next rest o {oCycles = Just (l, t), oCoreCycles = Just c}
     _ -> Left ("--cycles takes latency,throughput[,core cycles], not " ++ show v)
   a : _ -> Left ("unknown argument " ++ show a ++ "\n\n" ++ usage)
   where
-    next rest o' = genArgs rest (GenArgs out o' gold qn)
+    next rest o' = genArgs rest (GenArgs out o' gold qn bl)
     num v = maybe (Left ("not a number: " ++ show v)) Right (readMaybe v)
     splitOn c xs = case break (== c) xs of
       (a, []) -> [a]
       (a, _ : rest) -> a : splitOn c rest
 
 generate :: FilePath -> GenArgs -> IO ()
-generate path (GenArgs out o0 gold qnet) = do
+generate path (GenArgs out o0 gold qnet blocksDir) = do
   m <- readModel path
   goldTxt <- traverse readFile gold
   let result = do
@@ -134,8 +134,6 @@ generate path (GenArgs out o0 gold qnet) = do
         let nIn = case q of op : _ -> qOpIn op; [] -> 0
         when (oTop o0 == TopNNCore && nIn > 1024) $
           Left ("--top nncore: the network has " ++ show nIn ++ " inputs, the Avalon-MM register map at most 1024 (INPUT[0..1023]; docs/formats.md)")
-        when (isCnn sts && isNothing (oCycles o0) && oModule o0 /= "Net") $
-          Left "measuring the cycle counts of a CNN needs --name Net (or give them with --cycles L,T[,C])"
         Right (q, sts, notes)
   (q, sts, notes) <- either (\err -> hPutStrLn stderr (path ++ ": " ++ err) >> exitFailure) pure result
   createDirectoryIfMissing True out
@@ -154,20 +152,18 @@ generate path (GenArgs out o0 gold qnet) = do
   (o, goldOut) <-
     if isCnn sts && isNothing (oCycles o0)
       then do
-        putStrLn ("measuring the cycle counts in simulation (make measure GEN_DIR=" ++ out ++ ") ...")
-        (code, sout, serr) <- readProcessWithExitCode "make" ["-s", "--no-print-directory", "measure", "GEN_DIR=" ++ out] ""
-        cyc <- case (code, [(l, t) | ["latency", ls, "throughput", ts] <- map words (lines sout), Just l <- [readMaybe ls], Just t <- [readMaybe ts]]) of
-          (ExitSuccess, [c]) -> pure c
-          _ -> hPutStrLn stderr ("make measure failed:\n" ++ sout ++ serr ++ measureHint) >> exitFailure
+        blocks <- maybe defaultBlocks (fmap BlocksDir . makeAbsolute) blocksDir
+        putStrLn ("measuring the cycle counts in simulation (" ++ describeBlocks blocks ++ ") ...")
+        hFlush stdout
+        cyc <- measureNet blocks (oModule o0) (render o0 q sts) >>= orDie
         core <-
           if oTop o0 == TopNNCore
             then do
-              _ <- write o0 {oCycles = Just cyc}
-              putStrLn ("measuring CYCLES over the bus (make measure-avalon GEN_DIR=" ++ out ++ ") ...")
-              (code', sout', serr') <- readProcessWithExitCode "make" ["-s", "--no-print-directory", "measure-avalon", "GEN_DIR=" ++ out] ""
-              case (code', [c | ["cycles", cs] <- map words (lines sout'), Just c <- [readMaybe cs]]) of
-                (ExitSuccess, [c]) -> pure (Just c)
-                _ -> hPutStrLn stderr ("make measure-avalon failed:\n" ++ sout' ++ serr' ++ measureHint) >> exitFailure
+              let o1 = o0 {oCycles = Just cyc}
+              _ <- write o1
+              putStrLn "measuring CYCLES over the bus ..."
+              hFlush stdout
+              Just <$> (measureCore blocks (oModule o0) (render o1 q sts) >>= orDie)
             else pure Nothing
         let o' = o0 {oCycles = Just cyc, oCoreCycles = core}
         g <- write o'
@@ -183,10 +179,10 @@ generate path (GenArgs out o0 gold qnet) = do
             ++ (if qnet then ", " ++ (out </> "network.qnet") else "")
             ++ maybe "" (const (", " ++ (out </> "golden.txt") ++ " (CYCLES " ++ show (coreCycles o sts) ++ ")")) goldOut)
   where
+    orDie = either (\e -> hPutStrLn stderr (e ++ measureHint) >> exitFailure) pure
     measureHint =
-      "\nMeasuring runs in the current directory and needs a checkout of the fixfold repository"
-        ++ " (its Makefile and clash/tests), which the Hackage packages do not include."
-        ++ " Run generate there, or give the counts with --cycles L,T[,C]."
+      "\nMeasuring builds a small cabal project with fixfold-blocks (needs cabal and GHC; the first"
+        ++ " run builds Clash). Give the counts with --cycles L,T[,C] to skip it."
     numberStages = go 0
       where
         go _ [] = []

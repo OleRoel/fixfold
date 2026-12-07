@@ -22,6 +22,7 @@ same integers as fixfold's reference model and its C target.
 | `Blocks.Window` | CNN image streams: padding, sliding windows, max pooling |
 | `Blocks.Avalon` | A network behind an Avalon-MM register map, for a host processor |
 | `Blocks.Sim` | Simulation helpers for tests (not synthesisable) |
+| `Blocks.Measure` | Cycle counts of a generated network by simulation (used by `fixfold generate`) |
 
 ## Use
 

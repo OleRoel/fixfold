@@ -121,9 +121,14 @@ tables into `Net.hs`.
 ### Cycle counts
 
 For dense chains the generator computes latency and throughput. For CNNs it measures them: it
-writes the design, simulates one vector (`make measure`, and over the bus with `--top nncore`),
-then writes the files again with the measured values, which the generated module exports and
-the golden tests check.
+writes the design, simulates it (`Blocks.Measure` in fixfold-blocks; with `--top nncore` also
+over the bus), then writes the files again with the measured values, which the generated module
+exports and the golden tests check. To simulate, `generate` (`app/Measure.hs`) puts the
+generated modules into a small cabal project in `~/.cache/fixfold/measure-*` and runs it with
+`cabal run`, with fixfold-blocks from this checkout's `clash/` when it runs in one, from
+`--blocks DIR`, or else from Hackage. The project stays, so a later run compiles only the
+generated modules; `cabal.project.local` there takes settings of one's own (constraints,
+repositories).
 
 ### Avalon-MM wrapper (`Blocks.Avalon`, `--top nncore`)
 
