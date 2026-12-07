@@ -21,6 +21,7 @@ author:        Ole Roel
 maintainer:    Ole Roel (https://github.com/OleRoel/fixfold/issues)
 build-type:    Simple
 tested-with:   GHC == 9.10.3
+extra-doc-files: README.md, CHANGELOG.md
 
 source-repository head
   type:     git

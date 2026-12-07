@@ -23,7 +23,7 @@ author:        Ole Roel
 maintainer:    Ole Roel (https://github.com/OleRoel/fixfold/issues)
 build-type:    Simple
 tested-with:   GHC == 9.10.3
-extra-doc-files: README.md
+extra-doc-files: README.md, CHANGELOG.md
 -- the C target's hand-written operators, embedded by Gen.C (Template Haskell)
 extra-source-files: c/fixfold_ops.h
 
