@@ -52,7 +52,7 @@ CLASH_EXTS = BinaryLiterals ConstraintKinds DataKinds DeriveAnyClass DeriveGener
              TemplateHaskell TupleSections TypeApplications TypeFamilies TypeOperators
 GHC_CLASH = cd clash && cabal exec -v0 -- ghc -O1 -Wall $(addprefix -X,$(CLASH_EXTS))
 
-.PHONY: help build test example-vhdl generate gen-vhdl measure measure-avalon golden golden-avalon colour-test c-test c-avr-test c-install-test uno-camera uno-camera-test pi-webcam pi-webcam-test check-core check-model ref-check ref-check-bits bits-test inspect inspect-all clean
+.PHONY: help build test example-vhdl generate gen-vhdl golden golden-avalon colour-test c-test c-avr-test c-install-test uno-camera uno-camera-test pi-webcam pi-webcam-test check-core check-model ref-check ref-check-bits bits-test inspect inspect-all clean
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | sort | awk 'BEGIN {FS = ":.*?## "}; {printf "\033[36m%-30s\033[0m %s\n", $$1, $$2}'
@@ -114,18 +114,6 @@ golden: generate $(GOLDEN) ## Simulate the generated Net.hs against GOLDEN (GOLD
 	$(GHC_CLASH) -isrc -itests -i$(abspath $(GEN_DIR)) -outputdir ../build/golden/obj \
 	  -o ../build/golden/golden-test tests/Golden.hs
 	build/golden/golden-test $(GOLDEN) $(GOLDEN_VECTORS)
-
-measure: ## Cycle counts of the generated Net.hs in GEN_DIR by simulation (generate runs it for CNNs)
-	mkdir -p build/measure
-	$(GHC_CLASH) -isrc -itests -i$(abspath $(GEN_DIR)) -outputdir ../build/measure/obj \
-	  -o ../build/measure/measure tests/Measure.hs >/dev/null
-	build/measure/measure
-
-measure-avalon: ## CYCLES of the generated NNCore.hs in GEN_DIR over the bus, by simulation (generate --top nncore runs it for CNNs)
-	mkdir -p build/measure
-	$(GHC_CLASH) -isrc -itests -i$(abspath $(GEN_DIR)) -outputdir ../build/measure/obj-avalon \
-	  -o ../build/measure/measure-avalon tests/MeasureAvalon.hs >/dev/null
-	build/measure/measure-avalon
 
 golden-avalon: TOP = nncore
 golden-avalon: generate $(GOLDEN) ## Bus-level golden test of the generated NNCore.hs (Avalon-MM register map)

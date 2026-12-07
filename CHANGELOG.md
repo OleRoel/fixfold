@@ -1,5 +1,13 @@
 # Changelog of fixfold
 
+## 0.1.1.0 (2026-12-07)
+
+- `generate` measures a CNN's cycle counts without a checkout of the repository: it builds a
+  small cabal project with the generated modules in `~/.cache/fixfold`, with fixfold-blocks from
+  Hackage (>= 0.1.1), from `--blocks DIR` (new), or from `./clash` in a checkout. The
+  repository's `make measure` and `make measure-avalon` are gone.
+- Measuring no longer needs `--name Net`.
+
 ## 0.1.0.0 (2026-12-07)
 
 First release.

@@ -376,7 +376,7 @@ render o ops sts =
       , "import qualified " ++ oModule o ++ " as N"
       , ""
       , if cnn
-          then "-- | CYCLES register value of every inference, measured over the bus (make measure-avalon)"
+          then "-- | CYCLES register value of every inference, measured over the bus (fixfold generate, Blocks.Measure)"
           else "-- | CYCLES register value of every inference: N.latencyCycles + Blocks.Avalon.avalonOverhead"
       , "-- (a literal, so build scripts can read it; make golden-avalon checks both)."
       , "expectedCycles :: Int"
