@@ -36,7 +36,9 @@ its outputs keep the range an argmax needs: with B = 8 the outputs of an MNIST n
 40 in real terms, far outside Q4.4's [-8, 8). For B = 16 the two are the same.
 
 The sum is exact, so its order does not matter. A convolution is the same per output pixel and
-channel, over its k x k x C window; padding (even, `pads = [p, p, p, p]`) adds zeros.
+channel, over its k x k x C window; padding (even, `pads = [p, p, p, p]`) adds zeros. With G
+groups (ONNX `group`), output channel o sums over the k x k x C/G window of its group's input
+channels, `(o div (O/G)) * C/G` and on; G = C is a depthwise convolution.
 
 **Activations** (on the result):
 
@@ -76,10 +78,13 @@ otherwise; then
 | dense layer | nIn, nOut, act, weights (`[o][i]`, row-major), biases |
 | convolution, no padding | 0x8C01, C, H, W, O, K, act, weights (`[o][c][i][j]`, ONNX order), biases |
 | convolution, padding p > 0 | 0x8C02, C, H, W, O, K, p, act, weights, biases |
+| grouped convolution, G > 1 groups | 0x8C03, C, H, W, O, K, p, G, act, weights (`[o][c][i][j]`, c < C/G), biases |
 | max pooling | 0x8B01, C, H, W, K |
 
 `act`: 0 none, 1 ReLU, 2 Sigmoid, 3 Tanh, 0x100 + k LeakyReLU with alpha 2^-k. C, H, W are the
-operator's input channels and size (before padding), O the output channels, K the kernel side.
+operator's input channels and size (before padding), O the output channels, K the kernel side,
+G the groups (ONNX `group`; G = C is a depthwise convolution). A convolution with G = 1 hashes as
+before groups existed.
 Implementation: `Gen.Quant.netHashOps`; `fixfold check`, `generate` and `c` print it.
 
 ## 3. Golden files

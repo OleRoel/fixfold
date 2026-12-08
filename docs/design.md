@@ -100,6 +100,17 @@ An image stream carries one pixel per beat (all channels), in raster order. A co
   generator reorders the ONNX weights `[o][c][i][j]` to the window order). No new arithmetic,
   so the dense block's bit-exactness carries over.
 - `collect` joins the nf groups of P channels into one output pixel.
+- **Grouped and depthwise convolutions** (ONNX `group` > 1) use `Blocks.Grouped` instead of
+  `dense`: each output reads only the k·k·C/G window inputs of its group, so a depthwise layer
+  needs C times fewer multiplications than the same layer as an ordinary convolution with zero
+  weights. Which window input each product takes is a constant table the generator writes into
+  the module (wiring, a multiplexer per multiplier input over the reads); the weight and bias
+  ROMs have the dense block's layout. `--pe` P outputs in parallel, `--simd` S of each output's
+  k·k·C/G inputs per cycle: P·S multipliers, nf·(k·k·C/G)/S cycles per window. The window beat is
+  held in a register while it is computed, and the next one is taken in the cycle of the last
+  read. The pipeline after a read and the arithmetic are those of `dense`.
+  A depthwise 3×3 followed by a 1×1 convolution is the separable form of a convolution whose
+  kernels are combinations of a few fixed patterns (for example the low DCT frequencies).
 - `maxPool` keeps one row of partial maxima; rows and columns that do not fill a window are
   dropped (floor).
 - **Used region:** the generator computes backwards which rows and columns each operator's
@@ -291,8 +302,8 @@ layer to 8 bits as well would give 85.5 % (MLP) and 79.3 % (CNN): the logits tie
 ## Limits and next steps
 
 - Graphs must be chains: no branches, no residual Add, no concatenation.
-- Conv: square kernel, stride 1, same padding on all sides, no groups or dilation. MaxPool:
-  kernel = stride, no padding.
+- Conv: square kernel, stride 1, same padding on all sides, no dilation (groups: any G that
+  divides C and O). MaxPool: kernel = stride, no padding.
 - One Q format for the whole network; post-training quantization only. Values narrower than
   16 bits (`--bits`) everywhere; network.qnet (`--qnet`, SiliconBrain's host tools) holds 16-bit
   networks only.

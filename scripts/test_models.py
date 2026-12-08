@@ -6,7 +6,8 @@ Run in this repository's Python environment (pyproject.toml: torch, onnx, onnxru
 
   uv run python scripts/test_models.py models OUTDIR
       random-weight models and their input vectors: c1, c2, c1_same, l18, l32 (colour input,
-      Conv padding), leaky3, sigmoid, tanh (784-64-10 MLPs), sigout (a sigmoid on the outputs);
+      Conv padding), leaky3, sigmoid, tanh (784-64-10 MLPs), sigout (a sigmoid on the outputs),
+      dw, gc, dct (grouped and depthwise convolutions);
       OUTDIR/NAME.onnx and
       OUTDIR/inputs_NAME.txt
   uv run python scripts/test_models.py variants MLP.onnx GOLDEN OUTDIR
@@ -63,11 +64,31 @@ def models():
         # a table activation on the output layer (with --bits B < 16 its input is 16 bit)
         return nn.Sequential(nn.Linear(784, 64), nn.ReLU(), nn.Linear(64, 10), nn.Sigmoid()), (784,)
 
+    def dw():
+        # depthwise 3x3 with channel multiplier 2 and padding, then a 1x1 convolution
+        return nn.Sequential(nn.Conv2d(3, 6, 3, padding=1, groups=3), nn.ReLU(), nn.MaxPool2d(2),
+                             nn.Conv2d(6, 8, 1), nn.ReLU(), nn.MaxPool2d(2),
+                             nn.Flatten(), nn.Linear(8 * 4 * 4, 10)), (3, 16, 16)
+
+    def gc():
+        # a grouped convolution (2 groups of 3 input channels, no padding) first, on odd sizes:
+        # the floor of the pooling crops it (6x13x13: 1014 inputs, within nn_core's 1024)
+        return nn.Sequential(nn.Conv2d(6, 4, 3, groups=2), nn.ReLU(), nn.MaxPool2d(2),
+                             nn.Conv2d(4, 8, 3, padding=1, groups=4), nn.ReLU(), nn.MaxPool2d(2),
+                             nn.Flatten(), nn.Linear(8 * 2 * 2, 5)), (6, 13, 13)
+
+    def dct():
+        # the MNIST CNN with its second convolution split as SiliconBrain's DCT kernels:
+        # depthwise 3x3 (3 basis responses per channel, linear), then 1x1 to 16 channels
+        return nn.Sequential(nn.Conv2d(1, 8, 3), nn.ReLU(), nn.MaxPool2d(2),
+                             nn.Conv2d(8, 24, 3, groups=8), nn.Conv2d(24, 16, 1), nn.ReLU(), nn.MaxPool2d(2),
+                             nn.Flatten(), nn.Linear(16 * 5 * 5, 10)), (1, 28, 28)
+
     # in this order: every model's random weights (and hash) stay as before the later ones
-    # were added (c1, c2 first, then l18, l32, then the MLPs, then sigout)
+    # were added (c1, c2 first, then l18, l32, then the MLPs, then sigout, then dw, gc, dct)
     return {"c1": c1, "c2": c2, "l18": colour_cnn(18), "l32": colour_cnn(32),
             "leaky3": mlp(nn.LeakyReLU(0.125)), "sigmoid": mlp(nn.Sigmoid()), "tanh": mlp(nn.Tanh()),
-            "sigout": sigout}
+            "sigout": sigout, "dw": dw, "gc": gc, "dct": dct}
 
 def export(out):
     import torch
@@ -151,7 +172,8 @@ def cnn(name, conv=None, pool=None, flat_input=False, chans=4):
     c_in = groups  # one input channel per group
     pads = conv.get("pads", [0] * 4)  # [top, left, bottom, right]
     stride = conv.get("strides", [1, 1])[0]
-    conv_side = (28 + pads[0] + pads[2] - 3) // stride + 1
+    dil = conv.get("dilations", [1, 1])[0]
+    conv_side = (28 + pads[0] + pads[2] - (2 * dil + 1)) // stride + 1
     k, ps = pool.get("kernel_shape", [2, 2])[0], pool.get("strides", [2, 2])[0]
     ppads = pool.get("pads", [0] * 4)
     pool_side = (conv_side + ppads[0] + ppads[2] - k) // ps + 1
@@ -239,7 +261,7 @@ def variants(src, golden, out_dir):
     # must be rejected (Conv / MaxPool settings fixfold does not build)
     vs["bad_conv_pad"] = cnn("conv_pad", conv={"pads": [1, 1, 0, 0]})  # top / left only
     vs["bad_conv_stride"] = cnn("conv_stride", conv={"strides": [2, 2]})
-    vs["bad_conv_group"] = cnn("conv_group", conv={"group": 2}, chans=4)
+    vs["bad_conv_dilation"] = cnn("conv_dilation", conv={"dilations": [2, 2]})
     vs["bad_conv_flat"] = cnn("conv_flat", flat_input=True)
     vs["bad_pool_stride"] = cnn("pool_stride", pool={"strides": [1, 1]})
     vs["bad_pool_pad"] = cnn("pool_pad", pool={"pads": [1, 1, 1, 1]})
@@ -312,15 +334,19 @@ def int_forward(path, x):
             w = to_fixed(init[n.input[1]]); b = to_fixed(init[n.input[2]])
             k = w.shape[2]
             p = list(attrs["pads"])[0] if "pads" in attrs else (k - 1) // 2
+            groups = attrs.get("group", 1)
             vp = np.pad(v, ((0, 0), (p, p), (p, p)))
-            _, h, wd = vp.shape
+            c, h, wd = vp.shape
             ho, wo = h - k + 1, wd - k + 1
-            out = np.zeros((w.shape[0], ho, wo), dtype=np.int64)
+            o = w.shape[0]
+            cg, og = c // groups, o // groups  # input channels and outputs per group
+            out = np.zeros((o, ho, wo), dtype=np.int64)
             for y in range(ho):
                 for xx in range(wo):
-                    patch = vp[:, y:y + k, xx:xx + k]
-                    acc = (b << F) + np.tensordot(w, patch, axes=3)
-                    out[:, y, xx] = sat(acc >> F, out_bits)
+                    for gi in range(groups):
+                        patch = vp[gi * cg:(gi + 1) * cg, y:y + k, xx:xx + k]
+                        acc = (b[gi * og:(gi + 1) * og] << F) + np.tensordot(w[gi * og:(gi + 1) * og], patch, axes=3)
+                        out[gi * og:(gi + 1) * og, y, xx] = sat(acc >> F, out_bits)
             v = out
         elif op == "Relu":
             v = np.maximum(v, 0)

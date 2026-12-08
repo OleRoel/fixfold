@@ -105,7 +105,7 @@ cTooLarge ops = case [(k, what, n) | (k, op) <- zip [0 :: Int ..] ops, (what, n)
         [ ("input", count [qcC cv, qcH cv, qcW cv])
         , ("padded input", count [qcC cv, qcH cv + 2 * qcP cv, qcW cv + 2 * qcP cv])
         , ("output", count [qcO cv, convOutH cv, convOutW cv])
-        , ("weight array", count [qcO cv, qcC cv, qcK cv, qcK cv])
+        , ("weight array", count [qcO cv, qcC cv `div` qcG cv, qcK cv, qcK cv])
         ]
       QPool c h w _ -> [("input", count [c, h, w])]
     count = product . map toInteger
@@ -236,7 +236,7 @@ streamOut ops k = case ops !! k of
 -- input rows may only feed rows that pooling drops: the outputs can be ready before them).
 streamArrays :: Fmt -> [QOp] -> [(String, Int, String)]
 streamArrays fmt ops =
-  [ (vt, c * kk * (w + 2 * p), "window " ++ show k) | (k, QConvOp (QConv c _ w _ kk p _ _ _)) <- rowOps ]
+  [ (vt, c * kk * (w + 2 * p), "window " ++ show k) | (k, QConvOp (QConv c _ w _ kk p _ _ _ _)) <- rowOps ]
     ++ [ (rowT, rowN, "convrow") | rowBytes > 0 ]
     ++ [ (bytesType (outBytes fmt ops k), c * (w `div` kk), "pool " ++ show k) | (k, QPool c _ w kk) <- rowOps ]
     ++ [ (if acc32 fmt (ops !! sd) then "int32_t" else "int64_t", qOpOut (ops !! sd), "sums") ]
@@ -274,7 +274,7 @@ cFootprint False fmt ops = (consts, statics, io)
     vb = valueBytes fmt
     consts =
       sum [qOut l * (qIn l * vb + 8) | QDense l <- ops]
-        + sum [qcO cv * (qcC cv * qcK cv * qcK cv * vb + 8) | QConvOp cv <- ops]
+        + sum [qcO cv * ((qcC cv `div` qcG cv) * qcK cv * qcK cv * vb + 8) | QConvOp cv <- ops]
         + sum [1024 * vb | a <- [Sigmoid, Tanh], a `elem` concatMap opActs ops]
     (padN, acc32N, acc64N) = scratch fmt ops
     statics = sum [n * (if t == "int8_t" then 1 else 2) | (t, n) <- buffers fmt ops] + padN * vb + acc32N * 4 + acc64N * 8
@@ -319,7 +319,7 @@ renderC stream name sourceName fmt@(Fmt bits frac) ops = [(name ++ ".h", header)
     -- the largest array (elements, and bytes): weights, a buffer, the padded input, in and out;
     -- int and the object size must reach it (checked in NAME.c)
     arrays =
-      [(qOut l * qIn l, vb) | QDense l <- ops] ++ [(qcO cv * qcC cv * qcK cv * qcK cv, vb) | QConvOp cv <- ops]
+      [(qOut l * qIn l, vb) | QDense l <- ops] ++ [(qcO cv * (qcC cv `div` qcG cv) * qcK cv * qcK cv, vb) | QConvOp cv <- ops]
         ++ (if stream
               then [(n, tBytes t) | (t, n, _) <- streamArrays fmt ops] ++ [(rowC * rowW, vb), (nOut, 2)]
               else [(n, tBytes t) | (t, n) <- bufs] ++ [(padSize, vb), (nIn, vb), (nOut, 2)])
@@ -445,7 +445,7 @@ renderC stream name sourceName fmt@(Fmt bits frac) ops = [(name ++ ".h", header)
     -- the weights and biases of operator k (none for pooling)
     constants k op = case op of
       QDense (QLayer i o _ wt b) -> [arrayDecls [o, i] wt b]
-      QConvOp (QConv c _ _ o kk _ _ wt b) -> [arrayDecls [o, c, kk, kk] wt b]
+      QConvOp (QConv c _ _ o kk _ g _ wt b) -> [arrayDecls [o, c `div` g, kk, kk] wt b]
       QPool {} -> []
       where
         arrayDecls wDims wt b =
@@ -461,8 +461,8 @@ renderC stream name sourceName fmt@(Fmt bits frac) ops = [(name ++ ".h", header)
     call k op x y = case op of
       QDense (QLayer i o a _ _) ->
         "fixfold_dense(" ++ args [x, show vb, y, show ob, "&" ++ wName k ++ "[0][0]", bName k, show i, show o, fracM, bitsArg, actArgs a, a32] ++ ");"
-      QConvOp (QConv c h w o kk p a _ _) ->
-        "fixfold_conv2d(" ++ args [x, show vb, y, show ob, "&" ++ wName k ++ "[0][0][0][0]", bName k, show c, show h, show w, show o, show kk, show p, fracM, bitsArg, actArgs a, if p > 0 then padName else "0", a32, if acc32 fmt op then acc32Name else "0", if acc32 fmt op then "0" else acc64Name] ++ ");"
+      QConvOp (QConv c h w o kk p g a _ _) ->
+        "fixfold_conv2d(" ++ args [x, show vb, y, show ob, "&" ++ wName k ++ "[0][0][0][0]", bName k, show c, show h, show w, show o, show kk, show p, show g, fracM, bitsArg, actArgs a, if p > 0 then padName else "0", a32, if acc32 fmt op then acc32Name else "0", if acc32 fmt op then "0" else acc64Name] ++ ");"
       QPool c h w kk -> "fixfold_maxpool(" ++ args [x, show (if k == 0 then vb else outBytes fmt ops (k - 1)), y, show ob, show c, show h, show w, show kk] ++ ");"
       where
         args = intercalate ", "
@@ -571,7 +571,7 @@ renderC stream name sourceName fmt@(Fmt bits frac) ops = [(name ++ ".h", header)
         next k = sName (k + 1)
         inB k = if k == 0 then vb else outBytes fmt ops (k - 1)
         stage k = case ops !! k of
-          QConvOp cv@(QConv c h w o kk p a _ _) ->
+          QConvOp cv@(QConv c h w o kk p g a _ _) ->
             let wp = w + 2 * p
                 a32 = acc32 fmt (QConvOp cv)
              in [ "/* " ++ show k ++ ": " ++ describe (ops !! k) ++ ": a window of " ++ show kk ++ " rows */"
@@ -583,7 +583,7 @@ renderC stream name sourceName fmt@(Fmt bits frac) ops = [(name ++ ".h", header)
                      , "    if (++" ++ pName k ++ " >= " ++ show kk ++ ") {"
                      , "        fixfold_conv2d(" ++ intercalate ", "
                          [ arrName ("window " ++ show k), show (inB k), arrName "convrow", show (outBytes fmt ops k), "&" ++ wName k ++ "[0][0][0][0]"
-                         , bName k, show c, show kk, show wp, show o, show kk, "0", fracM, bitsOf k, actArgs a, "0"
+                         , bName k, show c, show kk, show wp, show o, show kk, "0", show g, fracM, bitsOf k, actArgs a, "0"
                          , if a32 then "1" else "0", if a32 then acc32Name else "0", if a32 then "0" else acc64Name ] ++ ");"
                      , "        " ++ next k ++ "(" ++ arrName "convrow" ++ ");"
                      , "    }"
@@ -648,6 +648,7 @@ describe :: QOp -> String
 describe (QDense l) = "dense " ++ show (qIn l) ++ " -> " ++ show (qOut l) ++ ", " ++ actName (qAct l)
 describe (QConvOp cv) =
   "conv " ++ show (qcK cv) ++ "x" ++ show (qcK cv) ++ (if qcP cv > 0 then " pad " ++ show (qcP cv) else "")
+    ++ (if qcG cv > 1 then " group " ++ show (qcG cv) else "")
     ++ ", " ++ dims [qcC cv, qcH cv, qcW cv] ++ " -> " ++ dims [qcO cv, convOutH cv, convOutW cv] ++ ", " ++ actName (qcAct cv)
 describe (QPool c h w k) = "maxpool " ++ show k ++ "x" ++ show k ++ ", " ++ dims [c, h, w] ++ " -> " ++ dims [c, h `div` k, w `div` k]
 
@@ -656,7 +657,7 @@ dims = intercalate "x" . map show
 
 opMacs :: QOp -> Int
 opMacs (QDense l) = qIn l * qOut l
-opMacs (QConvOp cv) = qcO cv * qcC cv * length (inside convOutH qcH) * length (inside convOutW qcW)
+opMacs (QConvOp cv) = qcO cv * (qcC cv `div` qcG cv) * length (inside convOutH qcH) * length (inside convOutW qcW)
   where
     -- (output row, kernel row) pairs inside the image (columns alike): padding costs no MACs
     inside out size = [() | o <- [0 .. out cv - 1], i <- [0 .. qcK cv - 1], let y = o + i - qcP cv, y >= 0, y < size cv]

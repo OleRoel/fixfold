@@ -182,19 +182,21 @@ FIXFOLD_INLINE void fixfold_dense(const void *FIXFOLD_RESTRICT x, int xb, void *
     }
 }
 
-/* Convolution, stride 1, zero padding P on every side: x[C][H][W] -> y[O][Ho][Wo] with
- * Ho = H + 2P - K + 1 (Wo alike), w[O][C][K][K], b[O]; results saturated to bits. x, w, the
- * table and pad of xb bytes, y of yb bytes.
+/* Convolution, stride 1, zero padding P on every side, G groups: x[C][H][W] -> y[O][Ho][Wo] with
+ * Ho = H + 2P - K + 1 (Wo alike), w[O][C/G][K][K], b[O]; output o sums over the C/G input
+ * channels of its group, (o / (O/G)) * (C/G) and on (G = 1: all of them; G = C: depthwise).
+ * Results saturated to bits. x, w, the table and pad of xb bytes, y of yb bytes.
  * Scratch: pad holds C * (H + 2P) * (W + 2P) values (unused if P == 0); the accumulators of one
  * output row, Wo values: acc32 if a32 (the sums fit int32, Gen.C's bound), else acc64 (the other
  * one is unused; both unused with FIXFOLD_CONV_DIRECT). */
 FIXFOLD_INLINE void fixfold_conv2d(const void *FIXFOLD_RESTRICT x, int xb, void *FIXFOLD_RESTRICT y, int yb,
                                    const FIXFOLD_FLASH void *w, const FIXFOLD_FLASH int64_t *b, int C, int H,
-                                   int W, int O, int K, int P, int frac, int bits, int act, int leak,
+                                   int W, int O, int K, int P, int G, int frac, int bits, int act, int leak,
                                    const FIXFOLD_FLASH void *table, void *FIXFOLD_RESTRICT pad, int a32,
                                    int32_t *FIXFOLD_RESTRICT acc32, int64_t *FIXFOLD_RESTRICT acc64)
 {
     const int Hp = H + 2 * P, Wp = W + 2 * P, Ho = Hp - K + 1, Wo = Wp - K + 1;
+    const int Cg = C / G, Og = O / G; /* input channels per group, outputs per group */
     const void *xp = x;
     if (P > 0) { /* the input inside a zero border, so no tap needs a bounds test */
         memset(pad, 0, (size_t)xb * (size_t)(C * Hp * Wp));
@@ -206,7 +208,8 @@ FIXFOLD_INLINE void fixfold_conv2d(const void *FIXFOLD_RESTRICT x, int xb, void 
     }
     if (FIXFOLD_CONV_DIRECT) { /* running offsets: index products cost several MULs on AVR */
         for (int o = 0; o < O; o++) {
-            const int wo = o * C * K * K;
+            const int wo = o * Cg * K * K;
+            const int x0 = (o / Og) * Cg * Hp * Wp; /* the first input channel of o's group */
             const int64_t bo = b[o];
             int yo = o * Ho * Wo;
             for (int oy = 0; oy < Ho; oy++)
@@ -215,7 +218,7 @@ FIXFOLD_INLINE void fixfold_conv2d(const void *FIXFOLD_RESTRICT x, int xb, void 
                     if (a32) { /* the bias fits as well: it is part of the bound */
                         int32_t s = (int32_t)bo;
                         int wi = wo;
-                        for (int c = 0, xc = oy * Wp + ox; c < C; c++, xc += Hp * Wp)
+                        for (int c = 0, xc = x0 + oy * Wp + ox; c < Cg; c++, xc += Hp * Wp)
                             for (int i = 0, xi = xc; i < K; i++, xi += Wp)
                                 for (int j = 0; j < K; j++, wi++)
                                     s += fixfold_mul(fixfold_get(xp, xi + j, xb), fixfold_getc(w, wi, xb), xb);
@@ -223,7 +226,7 @@ FIXFOLD_INLINE void fixfold_conv2d(const void *FIXFOLD_RESTRICT x, int xb, void 
                     } else {
                         int64_t s = bo;
                         int wi = wo;
-                        for (int c = 0, xc = oy * Wp + ox; c < C; c++, xc += Hp * Wp)
+                        for (int c = 0, xc = x0 + oy * Wp + ox; c < Cg; c++, xc += Hp * Wp)
                             for (int i = 0, xi = xc; i < K; i++, xi += Wp)
                                 for (int j = 0; j < K; j++, wi++)
                                     s += fixfold_mul(fixfold_get(xp, xi + j, xb), fixfold_getc(w, wi, xb), xb);
@@ -240,11 +243,11 @@ FIXFOLD_INLINE void fixfold_conv2d(const void *FIXFOLD_RESTRICT x, int xb, void 
             for (int ox = 0; ox < Wo; ox++)
                 if (a32) acc32[ox] = (int32_t)b[o];
                 else acc64[ox] = b[o];
-            for (int c = 0; c < C; c++)
+            for (int c = 0; c < Cg; c++)
                 for (int i = 0; i < K; i++) {
-                    const int row = (c * Hp + oy + i) * Wp;
+                    const int row = (((o / Og) * Cg + c) * Hp + oy + i) * Wp;
                     for (int j = 0; j < K; j++) { /* one weight over the whole output row */
-                        const int32_t wv = fixfold_getc(w, ((o * C + c) * K + i) * K + j, xb);
+                        const int32_t wv = fixfold_getc(w, ((o * Cg + c) * K + i) * K + j, xb);
                         if (a32)
                             for (int ox = 0; ox < Wo; ox++) acc32[ox] += fixfold_mul(fixfold_get(xp, row + ox + j, xb), wv, xb);
                         else

@@ -1,5 +1,13 @@
 # Changelog of fixfold
 
+## Unreleased
+
+- Grouped and depthwise convolutions (ONNX Conv with `group` > 1, any G that divides the input
+  and output channels): reference model, hash (a new word 0x8C03, docs/formats.md; networks
+  without groups keep their hashes), network.qnet version 5, the C target (`fixfold_conv2d`
+  takes the groups) and the hardware (`Blocks.Grouped` of fixfold-blocks, each output reads only
+  its group's inputs). Tested with three new test models (`make group-test`).
+
 ## 0.1.1.0 (2026-12-07)
 
 - `generate` measures a CNN's cycle counts without a checkout of the repository: it builds a
