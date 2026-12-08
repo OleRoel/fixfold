@@ -101,6 +101,10 @@ onnxruntime; uv sets up `.venv` on first use). Optional: an aarch64 cross compil
 `qemu-aarch64` (`make c-test`), podman (`make c-install-test`, `make c-avr-test`, `make uno-camera-test`), Quartus
 (`make check-core`).
 
+GitHub Actions (`.github/workflows/ci.yml`) runs `make test`, `make check-model` and `make c-test`
+(with `ref-check` and `ref-check-bits`, aarch64 under QEMU) on every pull request and push to
+`main`; the simulations of generated designs, Quartus and the board stay local.
+
 **From Hackage** (`fixfold`, `fixfold-blocks`): `cabal install fixfold` installs the generator.
 For a CNN, `fixfold generate` measures the cycle counts by simulation: it builds a small cabal
 project with the generated modules in `~/.cache/fixfold`, with fixfold-blocks from Hackage (or
