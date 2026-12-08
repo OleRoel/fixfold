@@ -39,6 +39,7 @@ module Gen.Clash
   ) where
 
 import Control.Monad (when)
+import Data.Bits ((.&.))
 import Data.List (intercalate)
 import qualified Data.Vector.Unboxed as U
 import Numeric (showHex)
@@ -373,6 +374,7 @@ describeStage k st = case st of
       ++ " -> " ++ show (qOut l) ++ "x" ++ show ho ++ "x" ++ show wo ++ " " ++ actName (qAct l) ++ ", pe " ++ show (fPe fd) ++ " x " ++ show (fNf fd)
       ++ " groups, simd " ++ show (fS fd) ++ " of " ++ show (qIn l) ++ " inputs (" ++ show (fPe fd * fS fd) ++ " MACs), "
       ++ show (groupedCycles l fd) ++ " cycles per pixel, " ++ show (ho * wo) ++ " pixels"
+      ++ (if fixedWeights l then ", weights fixed (0, +-2^j) in the logic" else "")
       ++ (let (fh, fw) = (h + 2 * p - kk + 1, w + 2 * p - kk + 1)
            in if (ho, wo) /= (fh, fw) then " (of " ++ show (fh * fw) ++ ": the rest is not used)" else "")
   SPool kk h w c -> "maxpool " ++ show kk ++ "x" ++ show kk ++ " on " ++ show c ++ "x" ++ show h ++ "x" ++ show w
@@ -389,12 +391,17 @@ padText p = if p > 0 then " pad " ++ show p else ""
 layerName :: Int -> String
 layerName k = "layer " ++ show k
 
+-- | All weights 0 or +-2^j: a product is the input shifted, negated or nothing.
+fixedWeights :: QLayer -> Bool
+fixedWeights l = U.all (\v -> v == 0 || isPow2 (abs v)) (qW l)
+  where isPow2 v = v > 0 && v .&. (v - 1) == 0
+
 -- | The files of the design: (file name, contents).
 render :: Opts -> [QOp] -> [Stage] -> [(FilePath, String)]
 render o ops sts =
   (oModule o ++ ".hs", top)
     : [("NNCore.hs", nncore) | oTop o == TopNNCore]
-    ++ concat [[(romName k "weights", weightRom l fd), (romName k "biases", biasRom l fd)] | (k, l, fd) <- zip3 [0 ..] layers folds]
+    ++ concat [[(romName k "weights", weightRom l fd) | k `notElem` fixedKs] ++ [(romName k "biases", biasRom l fd)] | (k, l, fd) <- zip3 [0 ..] layers folds]
   where
     -- the layers with multipliers, as dense layers in the stream's order, and their folds
     macs = [(l, fd) | st <- sts, Just (l, fd) <- [mac st]]
@@ -517,6 +524,16 @@ render o ops sts =
       Just (kk, p, h, w, _, (ho, wo), _) -> (ho, wo) /= (h + 2 * p - kk + 1, w + 2 * p - kk + 1)
       Nothing -> False
     groupedUsed = or [True | SGConv {} <- sts]
+    -- grouped layers whose weights are all 0 or +-2^j (a fixed basis, e.g. DCT kernels):
+    -- the weights become constants in the logic (Blocks.Rom.vecRom), the products wiring
+    fixedKs = [k | (k, SGConv _ _ _ _ _ _ _ l _ _) <- numbered, fixedWeights l]
+    weightsName k = "weights" ++ show k
+    fixedLines = concat
+      [ [ ""
+        , "-- | " ++ layerName k ++ ": the weights, all 0 or +-2^j, as constants (Blocks.Rom.vecRom; ROM layout as the weight ROM)."
+        , weightsName k ++ " :: Vec " ++ show (nf * t) ++ " (Vec " ++ show (pe * sd) ++ " " ++ valT ++ ")"
+        , weightsName k ++ " = unconcatI $(listToVecTH ([" ++ intercalate ", " (map show (concat (weightRows l fd))) ++ "] :: [" ++ valT ++ "]))" ]
+      | (k, SGConv _ _ _ _ _ _ _ l _ fd@(Fold _ _ nf pe sd)) <- numbered, k `elem` fixedKs, let t = qIn l `div` sd ]
     gatherName k = "gather" ++ show k
     gatherLines = concat
       [ [ ""
@@ -553,7 +570,7 @@ render o ops sts =
       ++ [ "import Blocks.Grouped (" ++ (if bits == 16 then "grouped" else "groupedB") ++ ")" | groupedUsed ]
       ++ [ "import Blocks.Domain (Dom100)"
          , "import Blocks.Fixed (Value)"
-         , "import Blocks.Rom (blobRom, " ++ (if bits == 16 then "loadRom" else "loadRomB") ++ ")"
+         , "import Blocks.Rom (blobRom, " ++ (if null fixedKs then "" else "vecRom, ") ++ (if bits == 16 then "loadRom" else "loadRomB") ++ ")"
          , "import Blocks.Stream (Block, (|>))"
          ]
       ++ [ "import Blocks.Window (" ++ intercalate ", " windowImports ++ ")" | not (null windowImports) ]
@@ -564,6 +581,7 @@ render o ops sts =
       ++ stageLines
       ++ tableLines
       ++ gatherLines
+      ++ fixedLines
       ++ [ ""
          , "-- | The network hash (docs/formats.md, section 2; the hash line of a golden file)."
          , "netHash :: Integer"
@@ -637,7 +655,8 @@ render o ops sts =
           SGConv kk p h w c (ho, wo) g l _ fd ->
             [ "-- " ++ layerName k ++ ": conv " ++ show kk ++ "x" ++ show kk ++ padText p ++ " group " ++ show g ++ ", " ++ show c ++ "x" ++ show h ++ "x" ++ show w
                 ++ " -> " ++ show (qOut l) ++ "x" ++ show ho ++ "x" ++ show wo ++ ", " ++ actName (qAct l) ++ ", pe " ++ show (fPe fd) ++ ", simd "
-                ++ show (fS fd) ++ " of " ++ show (qIn l) ++ ", " ++ show (fPe fd * fS fd) ++ " MACs, " ++ show (groupedCycles l fd) ++ " cycles per pixel" ]
+                ++ show (fS fd) ++ " of " ++ show (qIn l) ++ ", " ++ show (fPe fd * fS fd) ++ " MACs, " ++ show (groupedCycles l fd) ++ " cycles per pixel"
+                ++ (if k `elem` fixedKs then ", weights fixed (0, +-2^j)" else "") ]
           SPool kk h w c -> ["-- maxpool " ++ show kk ++ "x" ++ show kk ++ " on " ++ show c ++ "x" ++ show h ++ "x" ++ show w]
       | (k, st) <- numbered ]
 
@@ -685,7 +704,8 @@ render o ops sts =
     groupedLines k l (Fold _ n nf pe s) =
       [ "  |> " ++ call ++ " @" ++ show n ++ " @" ++ show nf ++ " @" ++ show pe ++ " @" ++ show (qIn l `div` s) ++ " @" ++ show s
           ++ " " ++ gatherName k
-      , "      (blobRom $(" ++ romSplice ++ show (pe * s) ++ " " ++ show (romName k "weights") ++ "))"
+      , if k `elem` fixedKs then "      (vecRom " ++ weightsName k ++ ")"
+        else "      (blobRom $(" ++ romSplice ++ show (pe * s) ++ " " ++ show (romName k "weights") ++ "))"
       , "      (blobRom $(" ++ romSplice ++ show pe ++ " " ++ show (romName k "biases") ++ "))"
       ]
       ++ actLines k l
@@ -710,8 +730,8 @@ render o ops sts =
 
     -- ROM layouts of Blocks.Dense: weights g * nIn/s + c -> W[g*pe + k][c*s + j] (k-major),
     -- biases g -> b[g*pe + k]
-    weightRom l (Fold _ _ nf pe s) =
-      romFile (pe * s)
+    weightRom l fd = romFile (fPe fd * fS fd) (weightRows l fd)
+    weightRows l (Fold _ _ nf pe s) =
         [ [qW l U.! ((g * pe + k) * qIn l + c * s + j) | k <- [0 .. pe - 1], j <- [0 .. s - 1]]
         | g <- [0 .. nf - 1], c <- [0 .. qIn l `div` s - 1] ]
     -- the gather table of a grouped convolution, in the weights' layout (Blocks.Grouped)

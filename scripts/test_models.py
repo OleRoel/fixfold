@@ -79,10 +79,18 @@ def models():
 
     def dct():
         # the MNIST CNN with its second convolution split as SiliconBrain's DCT kernels:
-        # depthwise 3x3 (3 basis responses per channel, linear), then 1x1 to 16 channels
-        return nn.Sequential(nn.Conv2d(1, 8, 3), nn.ReLU(), nn.MaxPool2d(2),
-                             nn.Conv2d(8, 24, 3, groups=8), nn.Conv2d(24, 16, 1), nn.ReLU(), nn.MaxPool2d(2),
-                             nn.Flatten(), nn.Linear(16 * 5 * 5, 10)), (1, 28, 28)
+        # depthwise 3x3 (3 basis responses per channel, linear), then 1x1 to 16 channels.
+        # The depthwise weights are the integer basis (ones, x and y gradient: 0, +-1), so
+        # generate fixes them in the logic (Blocks.Rom.vecRom)
+        import torch
+        m = nn.Sequential(nn.Conv2d(1, 8, 3), nn.ReLU(), nn.MaxPool2d(2),
+                          nn.Conv2d(8, 24, 3, groups=8), nn.Conv2d(24, 16, 1), nn.ReLU(), nn.MaxPool2d(2),
+                          nn.Flatten(), nn.Linear(16 * 5 * 5, 10))
+        g = torch.tensor([-1.0, 0.0, 1.0])
+        basis = torch.stack([torch.ones(3, 3), g.repeat(3, 1), g[:, None].repeat(1, 3)])
+        with torch.no_grad():
+            m[3].weight.copy_(basis.repeat(8, 1, 1).unsqueeze(1))
+        return m, (1, 28, 28)
 
     # in this order: every model's random weights (and hash) stay as before the later ones
     # were added (c1, c2 first, then l18, l32, then the MLPs, then sigout, then dw, gc, dct)

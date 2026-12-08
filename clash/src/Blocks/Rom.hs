@@ -15,6 +15,7 @@
 module Blocks.Rom
   ( Rom
   , blobRom
+  , vecRom
   , listRom
   , loadRom
   , loadRomB
@@ -45,6 +46,15 @@ blobRom
   :: (HiddenClock dom, HiddenEnable dom, KnownNat n, KnownNat d, KnownNat p, KnownNat b, d <= n)
   => MemBlob n (p * b) -> Rom dom d (Vec p (Signed b))
 blobRom blob = fmap unpack . romBlob blob
+
+-- | A ROM whose words are constants in the logic (LUTs, no block RAM): the
+-- address is registered, the word looked up from the table. With one word
+-- (d = 1) the address has no bits and the ROM is the constant word itself, so
+-- a block multiplying by it multiplies by constants, which synthesis reduces
+-- (by 0 and +-2^j: to wiring, a negation, nothing). For small tables of
+-- constant weights, e.g. the fixed basis of a depthwise convolution.
+vecRom :: (HiddenClock dom, HiddenEnable dom, KnownNat d, 1 <= d) => Vec d a -> Rom dom d a
+vecRom tbl = fmap (tbl !!) . delay 0
 
 -- | Simulation-only ROM from a list of words (address 0 first).
 listRom :: forall dom d a. (HiddenClock dom, HiddenEnable dom, KnownNat d, NFDataX a) => [a] -> Rom dom d a
