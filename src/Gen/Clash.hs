@@ -40,7 +40,7 @@ module Gen.Clash
   ) where
 
 import Control.Monad (when)
-import Data.Bits ((.&.))
+import Data.Bits (countTrailingZeros, (.&.))
 import Data.List (intercalate)
 import qualified Data.Vector.Unboxed as U
 import Numeric (showHex)
@@ -399,6 +399,11 @@ fixedWeights :: QLayer -> Bool
 fixedWeights l = U.all (\v -> v == 0 || isPow2 (abs v)) (qW l)
   where isPow2 v = v > 0 && v .&. (v - 1) == 0
 
+-- | A weight 0 or +-2^j as Blocks.Grouped's shift code: 0, j + 1 for 2^j, -(j + 1) for -2^j.
+pow2Code :: Int -> Int
+pow2Code 0 = 0
+pow2Code v = signum v * (countTrailingZeros (abs v) + 1)
+
 -- | The files of the design: (file name, contents).
 render :: Opts -> [QOp] -> [Stage] -> [(FilePath, String)]
 render o ops sts =
@@ -527,15 +532,21 @@ render o ops sts =
       Just (kk, p, h, w, _, (ho, wo), _) -> (ho, wo) /= (h + 2 * p - kk + 1, w + 2 * p - kk + 1)
       Nothing -> False
     groupedUsed = or [True | SGConv {} <- sts]
+    -- the grouped blocks used: with ROM weights, with fixed weights (and their codes' type)
+    groupedImports =
+      [if bits == 16 then "grouped" else "groupedB" | or [k `notElem` fixedKs | (k, SGConv {}) <- numbered]]
+        ++ (if null fixedKs then [] else [if bits == 16 then "groupedFixed" else "groupedFixedB", "Pow2"])
     -- grouped layers whose weights are all 0 or +-2^j (a fixed basis, e.g. DCT kernels):
-    -- the weights become constants in the logic (Blocks.Rom.vecRom), the products wiring
+    -- Blocks.Grouped.groupedFixed with the weights as constant shift codes: no multipliers,
+    -- the products are wiring
     fixedKs = [k | (k, SGConv _ _ _ _ _ _ _ l _ _) <- numbered, fixedWeights l]
-    weightsName k = "weights" ++ show k
+    codesName k = "codes" ++ show k
     fixedLines = concat
       [ [ ""
-        , "-- | " ++ layerName k ++ ": the weights, all 0 or +-2^j, as constants (Blocks.Rom.vecRom; ROM layout as the weight ROM)."
-        , weightsName k ++ " :: Vec " ++ show (nf * t) ++ " (Vec " ++ show (pe * sd) ++ " " ++ valT ++ ")"
-        , weightsName k ++ " = unconcatI $(listToVecTH ([" ++ intercalate ", " (map show (concat (weightRows l fd))) ++ "] :: [" ++ valT ++ "]))" ]
+        , "-- | " ++ layerName k ++ ": the weights, all 0 or +-2^j, as shift codes (Blocks.Grouped.Pow2: 0, j + 1 for 2^j,"
+        , "-- -(j + 1) for -2^j; layout as the weight ROM)."
+        , codesName k ++ " :: Vec " ++ show (nf * t) ++ " (Vec " ++ show (pe * sd) ++ " Pow2)"
+        , codesName k ++ " = unconcatI $(listToVecTH ([" ++ intercalate ", " (map (show . pow2Code) (concat (weightRows l fd))) ++ "] :: [Pow2]))" ]
       | (k, SGConv _ _ _ _ _ _ _ l _ fd@(Fold _ _ nf pe sd)) <- numbered, k `elem` fixedKs, let t = qIn l `div` sd ]
     gatherName k = "gather" ++ show k
     gatherLines = concat
@@ -570,10 +581,10 @@ render o ops sts =
          ]
       ++ [ "import Blocks.Act (" ++ intercalate ", " actImports ++ ")" | not (null actImports) ]
       ++ [ "import Blocks.Dense (" ++ (if bits == 16 then "dense" else "denseB") ++ ")" ]
-      ++ [ "import Blocks.Grouped (" ++ (if bits == 16 then "grouped" else "groupedB") ++ ")" | groupedUsed ]
+      ++ [ "import Blocks.Grouped (" ++ intercalate ", " groupedImports ++ ")" | groupedUsed ]
       ++ [ "import Blocks.Domain (Dom100)"
          , "import Blocks.Fixed (Value)"
-         , "import Blocks.Rom (blobRom, " ++ (if null fixedKs then "" else "vecRom, ") ++ (if bits == 16 then "loadRom" else "loadRomB") ++ ")"
+         , "import Blocks.Rom (blobRom, " ++ (if bits == 16 then "loadRom" else "loadRomB") ++ ")"
          , "import Blocks.Stream (Block, (|>))"
          ]
       ++ [ "import Blocks.Window (" ++ intercalate ", " windowImports ++ ")" | not (null windowImports) ]
@@ -707,16 +718,18 @@ render o ops sts =
     groupedLines k l (Fold _ n nf pe s) =
       [ "  |> " ++ call ++ " @" ++ show n ++ " @" ++ show nf ++ " @" ++ show pe ++ " @" ++ show (qIn l `div` s) ++ " @" ++ show s
           ++ " " ++ gatherName k
-      , if k `elem` fixedKs then "      (vecRom " ++ weightsName k ++ ")"
+      , if fixed then "      " ++ codesName k
         else "      (blobRom $(" ++ romSplice ++ show (pe * s) ++ " " ++ show (romName k "weights") ++ "))"
       , "      (blobRom $(" ++ romSplice ++ show pe ++ " " ++ show (romName k "biases") ++ "))"
       ]
       ++ actLines k l
       where
         outBits = if k == lastMacK then 16 else bits
+        fixed = k `elem` fixedKs
+        name = if fixed then "groupedFixed" else "grouped"
         call
-          | bits == 16 = "grouped @" ++ show (oFrac o)
-          | otherwise = "groupedB @" ++ show (oFrac o) ++ " @" ++ show bits ++ " @" ++ show outBits
+          | bits == 16 = name ++ " @" ++ show (oFrac o)
+          | otherwise = name ++ "B @" ++ show (oFrac o) ++ " @" ++ show bits ++ " @" ++ show outBits
 
     romSplice = if bits == 16 then "loadRom " else "loadRomB " ++ show bits ++ " "
 

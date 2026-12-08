@@ -9,7 +9,7 @@
 -- formulas of docs/formats.md (as Gen.Quant), the folded dense layer against the
 -- same formulas with random weights, and the CNN blocks (window, max pooling,
 -- collect, convolution = window |> dense, a small CNN) and the grouped layer
--- (random gather tables, a depthwise convolution, a fixed basis from vecRom) against list references of
+-- (random gather tables, a depthwise convolution, a fixed basis from vecRom and from groupedFixed) against list references of
 -- the same integer formulas.
 module Main (main) where
 
@@ -361,7 +361,23 @@ groupedChecks
      ( KnownNat n, KnownNat nf, KnownNat pe, KnownNat t, KnownNat s
      , 1 <= n, 1 <= nf, 1 <= pe, 1 <= t, 1 <= s, KnownNat (GDepth t), 1 <= GDepth t )
   => Int -> [Check]
-groupedChecks seed =
+groupedChecks = groupedChecksWith @n @nf @pe @t @s False
+
+-- | 'groupedFixed' as 'groupedChecks', with random weights 0 or +-2^j (j up to
+-- 15: -2^15 included) as shift codes.
+groupedFixedChecks
+  :: forall n nf pe t s.
+     ( KnownNat n, KnownNat nf, KnownNat pe, KnownNat t, KnownNat s
+     , 1 <= n, 1 <= nf, 1 <= pe, 1 <= t, 1 <= s, KnownNat (GDepth t), 1 <= GDepth t )
+  => Int -> [Check]
+groupedFixedChecks = groupedChecksWith @n @nf @pe @t @s True
+
+groupedChecksWith
+  :: forall n nf pe t s.
+     ( KnownNat n, KnownNat nf, KnownNat pe, KnownNat t, KnownNat s
+     , 1 <= n, 1 <= nf, 1 <= pe, 1 <= t, 1 <= s, KnownNat (GDepth t), 1 <= GDepth t )
+  => Bool -> Int -> [Check]
+groupedChecksWith fixed seed =
   [ (printf "%s, stalls %d: outputs bit-exact" name sc, outputs tr == ref)
   | (sc, pIdle, pRdy) <- scenarios
   , let tr = run (bools (sc * 7 + seed) pIdle) (bools (sc * 13 + seed) pRdy) (40 * perBeat * nBeat + 200)
@@ -373,11 +389,16 @@ groupedChecks seed =
     nOut = nf * pe
     nBeat = 6
     perBeat = nf * t
-    name = printf "grouped %d -> %d (pe %d, t %d, s %d)" n nOut pe t s :: String
+    name = printf "%s %d -> %d (pe %d, t %d, s %d)" (if fixed then "groupedFixed" else "grouped" :: String) n nOut pe t s :: String
     big = even seed
     -- word g * t + r, position k * s + j: an input index and a weight
     idx = chunks (pe * s) (take (nf * t * pe * s) (ints seed 0 (n - 1)))
-    wts = chunks (pe * s) (take (nf * t * pe * s) (ints (seed + 1) (if big then -32768 else -2048) (if big then 32767 else 2047)))
+    wts = chunks (pe * s) (take (nf * t * pe * s) (if fixed then map pow2 (ints (seed + 1) (-16) 15)
+                                                   else ints (seed + 1) (if big then -32768 else -2048) (if big then 32767 else 2047)))
+    -- -16 .. 15 -> -2^15 .. -1, 0, 1 .. 2^14 (and 0 again for 15, so zeros are frequent)
+    pow2 v | v < 0 = negate (2 ^ (negate v - 1))
+           | v == 0 || v == 15 = 0
+           | otherwise = 2 ^ (v - 1)
     b = take nOut (ints (seed + 2) (-32768) 32767)
     xs = chunks n (take (nBeat * n) (ints (seed + 3) (-4096) 4095))
     ref =
@@ -391,7 +412,11 @@ groupedChecks seed =
     bWords = [vec [fromIntegral (b !! (g * pe + k)) | k <- [0 .. pe - 1]] | g <- [0 .. nf - 1]] :: [Vec pe Value]
     beats = map (vec . map fromIntegral) xs :: [Vec n Value]
 
-    run idle ready cyc = runBlock @Dom100 (grouped @8 @n @nf @pe @t @s table (listRom wWords) (listRom bWords)) idle ready cyc beats
+    codes = vec [vec [maybe (error "not 0 or +-2^j") id (pow2Code (toInteger w')) | w' <- ws] | ws <- wts] :: Vec (nf * t) (Vec (pe * s) Pow2)
+    blk :: C.HiddenClockResetEnable Dom100 => Block Dom100 (Vec n Value) (Vec pe Value)
+    blk | fixed = groupedFixed @8 @n @nf @pe @t @s table codes (listRom bWords)
+        | otherwise = grouped @8 @n @nf @pe @t @s table (listRom wWords) (listRom bWords)
+    run idle ready cyc = runBlock @Dom100 blk idle ready cyc beats
     outputs tr = chunks nOut (map (fromIntegral :: Value -> Int) (concatMap C.toList (transferred tr)))
 
     t0 = run [False] [True] (perBeat * nBeat + 50)
@@ -429,6 +454,8 @@ basisChecks :: Int -> [Check]
 basisChecks seed =
   imageChecks "fixed basis 3x3 x3, 6x5x3 -> 9 (vecRom, one word: pe 9, t 1, s 9)" blk1 imgs ref (3 * 30 + 60)
     ++ imageChecks "fixed basis 3x3 x3, 6x5x3 -> 9 (vecRom, 9 words: pe 3 x 3 groups, t 3, s 3)" blk3 imgs ref (3 * 12 * 9 + 60)
+    ++ imageChecks "fixed basis 3x3 x3, 6x5x3 -> 9 (groupedFixed, one word: pe 9, t 1, s 9)" fix1 imgs ref (3 * 30 + 60)
+    ++ imageChecks "fixed basis 3x3 x3, 6x5x3 -> 9 (groupedFixed, 9 words: pe 3 x 3 groups, t 3, s 3)" fix3 imgs ref (3 * 12 * 9 + 60)
   where
     (c, mult, k) = (3, 3, 3) :: (Int, Int, Int)
     nOut = c * mult
@@ -452,6 +479,14 @@ basisChecks seed =
       |> grouped @8 @27 @1 @9 @1 @9 (vec (map (vec . map fromIntegral) t1)) (vecRom (vec (map (vec . map fromIntegral) w1))) (listRom (bW 9))
     blk3 = slidingWindow @3 @6 @5 @3
       |> grouped @8 @27 @3 @3 @3 @3 (vec (map (vec . map fromIntegral) t3)) (vecRom (vec (map (vec . map fromIntegral) w3))) (listRom (bW 3))
+      |> collect @3 @3
+    codesOf :: (C.KnownNat a, C.KnownNat b) => [[Int]] -> Vec a (Vec b Pow2)
+    codesOf = vec . map (vec . map (\w' -> maybe (error "not 0 or +-2^j") id (pow2Code (toInteger w'))))
+    fix1, fix3 :: C.HiddenClockResetEnable Dom100 => Block Dom100 (Vec 3 Value) (Vec 9 Value)
+    fix1 = slidingWindow @3 @6 @5 @3
+      |> groupedFixed @8 @27 @1 @9 @1 @9 (vec (map (vec . map fromIntegral) t1)) (codesOf w1) (listRom (bW 9))
+    fix3 = slidingWindow @3 @6 @5 @3
+      |> groupedFixed @8 @27 @3 @3 @3 @3 (vec (map (vec . map fromIntegral) t3)) (codesOf w3) (listRom (bW 3))
       |> collect @3 @3
 
 -- | A small CNN of every block: 1x10x10 -> conv 3 (4 ch, ReLU) -> 4x8x8 ->
@@ -533,6 +568,11 @@ main = do
           ++ groupedChecks @27 @4 @6 @1 @3 62  -- one read per group
           ++ groupedChecks @5  @3 @2 @4 @1 63  -- inputs read several times
           ++ groupedChecks @72 @2 @12 @3 @3 64 -- saturating weights
+          ++ groupedFixedChecks @9  @1 @1 @9 @1 70  -- one output, serial
+          ++ groupedFixedChecks @12 @2 @3 @2 @2 71  -- 6 outputs in 2 groups, s 2
+          ++ groupedFixedChecks @27 @4 @6 @1 @3 72  -- one read per group
+          ++ groupedFixedChecks @5  @3 @2 @4 @1 73  -- inputs read several times
+          ++ groupedFixedChecks @72 @2 @12 @3 @3 74 -- large shifts saturate
           ++ depthwiseChecks 65
           ++ depthwiseChecks 66                -- saturating weights
           ++ basisChecks 67

@@ -46,13 +46,18 @@
 --
 -- Weight ROM: nf * t words of pe * s values, word @g * t + r@ holds
 -- @W[g*t+r][k*s+j]@ (k-major). Bias ROM: nf words, word g holds @b[g*pe + k]@.
-module Blocks.Grouped (grouped, groupedB, GDepth) where
+--
+-- Weights that are all 0 or +-2^j (a fixed basis): 'groupedFixed', with the
+-- weights as constant shift codes instead of a ROM; no multipliers, and two
+-- register stages fewer.
+module Blocks.Grouped (grouped, groupedB, groupedFixed, groupedFixedB, Pow2, pow2Code, GDepth) where
 
 import Clash.Prelude
 
 import Blocks.Fixed (Acc, Value, addProd, biasAcc, mulProd, rescale)
 import Blocks.Rom (Rom)
 import Blocks.Stream (Block)
+import qualified Prelude as P
 
 -- | Entries of the output queue: 1 + ceil (5 / t), t reads per group (as
 -- 'Blocks.Dense.Depth').
@@ -168,3 +173,139 @@ groupedB table wRom bRom (inp, rdy) = (out, rdyUp)
            | lastBeat = s1 { sW = 0, sR = 0, sG = 0 }
            | lastR = s1 { sW = sW s + 1, sR = 0, sG = sG s + 1 }
            | otherwise = s1 { sW = sW s + 1, sR = sR s + 1 }
+
+-- * Fixed weights
+
+-- | A weight 0 or +-2^j as a shift code: 0 for 0, j + 1 for 2^j, -(j + 1) for
+-- -2^j (j < 31). The product with such a weight is the input shifted, negated or
+-- 0: no multiplier.
+type Pow2 = Signed 6
+
+-- | The code of a weight 0 or +-2^j ('Pow2'); 'Nothing' for any other weight.
+pow2Code :: Integer -> Maybe Pow2
+pow2Code 0 = Just 0
+pow2Code w = go 0 (P.abs w)
+  where
+    go j m
+      | m == 1 = Just (fromIntegral (if w > 0 then j + 1 else negate (j + 1)))
+      | m `P.mod` 2 == 1 || j >= 30 = Nothing
+      | otherwise = go (j + 1 :: Integer) (m `P.div` 2)
+
+-- | The product of an input and a weight given by its 'Pow2' code: equal to
+-- 'mulProd' with the weight itself, its full width (2 * bi bits) included.
+mulPow2 :: forall bi. KnownNat bi => Signed bi -> Pow2 -> Signed (bi + bi)
+mulPow2 x c
+  | c == 0 = 0
+  | c > 0 = p
+  | otherwise = negate p
+  where
+    p = resize x `shiftL` (fromIntegral (abs c) - 1)
+
+-- | The 16-bit layer (Q(16-f).f): 'groupedFixedB' with bi = bo = 16.
+groupedFixed
+  :: forall f n nf pe t s dom.
+     ( HiddenClockResetEnable dom
+     , KnownNat f, KnownNat n, KnownNat nf, KnownNat pe, KnownNat t, KnownNat s
+     , 1 <= n, 1 <= nf, 1 <= pe, 1 <= t, 1 <= s
+     , KnownNat (GDepth t), 1 <= GDepth t )
+  => Vec (nf * t) (Vec (pe * s) (Index n))  -- ^ gather table
+  -> Vec (nf * t) (Vec (pe * s) Pow2)       -- ^ weights as shift codes
+  -> Rom dom nf (Vec pe Value)              -- ^ biases
+  -> Block dom (Vec n Value) (Vec pe Value)
+groupedFixed = groupedFixedB @f @16 @16 @n @nf @pe @t @s
+
+-- | 'groupedB' for weights that are all 0 or +-2^j (a fixed basis, e.g. DCT
+-- kernels as depthwise 3x3 + 1x1), given as constant shift codes ('Pow2') in
+-- the layout of the weight ROM. The same outputs and the same nf * t cycles per
+-- beat, but the products need neither multipliers nor registers: in the cycle of
+-- a read the selected inputs are shifted by the read's codes and summed over s,
+-- and only that sum is registered (groupedB registers the selected inputs, then
+-- the products, then their sum). The bias ROM is read as in groupedB.
+groupedFixedB
+  :: forall f bi bo n nf pe t s dom.
+     ( HiddenClockResetEnable dom
+     , KnownNat f, KnownNat bi, KnownNat bo, KnownNat n, KnownNat nf, KnownNat pe, KnownNat t, KnownNat s
+     , 1 <= bi, 1 <= bo, 1 <= n, 1 <= nf, 1 <= pe, 1 <= t, 1 <= s
+     , KnownNat (GDepth t), 1 <= GDepth t )
+  => Vec (nf * t) (Vec (pe * s) (Index n))
+  -> Vec (nf * t) (Vec (pe * s) Pow2)
+  -> Rom dom nf (Vec pe (Signed bi))
+  -> Block dom (Vec n (Signed bi)) (Vec pe (Signed bo))
+groupedFixedB table codes bRom (inp, rdy) = (out, rdyUp)
+  where
+    (out, rdyUp, bA) = unbundle (mealy step s0 (bundle (inp, rdy, bRom bA)))
+
+    s0 :: StF bi bo n nf pe t s (GDepth t)
+    s0 = StF Nothing 0 0 0 0 Nothing (repeat 0) Nothing (repeat (repeat 0)) 0
+
+    depth = natToNum @(GDepth t) :: Index (GDepth t + 1)
+
+    step s (i, r, bs) = (s', (outBeat, up, fG s))
+      where
+        outBeat = if fQn s == 0 then Nothing else Just (fQ s !! (0 :: Index (GDepth t)))
+
+        -- t: one read per cycle on the held beat
+        firstR = fR s == 0
+        lastR = fR s == maxBound
+        lastBeat = lastR && fG s == maxBound
+        issue = case fCur s of
+          Just _ -> not firstR || fInfl s < depth
+          Nothing -> False
+        up = case fCur s of
+          Nothing -> True
+          Just _ -> issue && lastBeat
+        -- the read's products, summed over s per output (wiring and adders)
+        sums = case fCur s of
+          Just x ->
+            map (sum . map resize)
+              (unconcat (SNat @s) (zipWith mulPow2 (map (x !!) (table !! fW s)) (codes !! fW s)))
+              :: Vec pe (Signed (bi + bi + s - 1))
+          Nothing -> repeat 0
+
+        -- t+1: the group's bias arrives (bias ROM read at t) -> accumulate; after the
+        -- group's last read the result goes to fFin
+        (acc', fin') = case fSum s of
+          Nothing -> (fAcc s, Nothing)
+          Just (ps, start, lastG) ->
+            let a = zipWith addProd (if start then map (biasAcc @f) bs else fAcc s) ps
+             in (a, if lastG then Just a else Nothing)
+
+        -- t+2: rescale -> the output queue
+        done = map (rescale @f @bo) <$> fFin s
+        taken = fQn s /= 0 && r
+        (q1, n1) = if taken then (fQ s <<+ repeat 0, fQn s - 1) else (fQ s, fQn s)
+        (q2, n2) = case done of
+          Nothing -> (q1, n1)
+          Just v -> (replace n1 v q1, n1 + 1)
+
+        infl' = fInfl s + (if issue && firstR then 1 else 0) - (if taken then 1 else 0)
+
+        cur' = case i of
+          Just v | up -> Just v
+          _ | issue && lastBeat -> Nothing
+            | otherwise -> fCur s
+
+        s1 = s { fCur = cur'
+               , fSum = if issue then Just (sums, firstR, lastR) else Nothing
+               , fAcc = acc', fFin = fin'
+               , fQ = q2, fQn = n2, fInfl = infl' }
+
+        s' | not issue = s1
+           | lastBeat = s1 { fW = 0, fR = 0, fG = 0 }
+           | lastR = s1 { fW = fW s + 1, fR = 0, fG = fG s + 1 }
+           | otherwise = s1 { fW = fW s + 1, fR = fR s + 1 }
+
+data StF bi bo n nf pe t s d = StF
+  { fCur  :: Maybe (Vec n (Signed bi))     -- ^ the beat being computed
+  , fG    :: Index nf                      -- ^ group being read
+  , fR    :: Index t                       -- ^ read within the group
+  , fW    :: Index (nf * t)                -- ^ table address: g * t + r
+  , fInfl :: Index (d + 1)                 -- ^ groups started and not yet taken
+  , fSum  :: Maybe (Vec pe (Signed (bi + bi + s - 1)), Bool, Bool)
+    -- ^ last cycle's read: the sums over s per output, first and last read of the group
+  , fAcc  :: Vec pe Acc
+  , fFin  :: Maybe (Vec pe Acc)
+  , fQ    :: Vec d (Vec pe (Signed bo))     -- ^ output queue, head first
+  , fQn   :: Index (d + 1)
+  }
+  deriving (Generic, NFDataX)
