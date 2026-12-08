@@ -26,7 +26,7 @@ import Numeric (showHex)
 import System.Directory (createDirectoryIfMissing, makeAbsolute)
 import System.Environment (getArgs)
 import System.Exit (exitFailure)
-import System.FilePath (takeFileName, (</>))
+import System.FilePath (takeExtension, takeFileName, (</>))
 import System.IO (hFlush, hPutStrLn, stderr, stdout)
 import Text.Read (readMaybe)
 
@@ -175,7 +175,7 @@ generate path (GenArgs out o0 gold qnet blocksDir) = do
             ++ ", throughput 1 vector / " ++ show (netThroughput o sts) ++ " cycles"
             ++ ", latency " ++ show (netLatency o sts) ++ " cycles" ++ (if not (isCnn sts) then "" else if isNothing (oCycles o0) then " (measured)" else " (given with --cycles)"))
   putStrLn ("wrote " ++ (out </> (oModule o ++ ".hs")) ++ (if oTop o == TopNNCore then ", " ++ (out </> "NNCore.hs") else "")
-            ++ " and " ++ show (2 * length (macFolds sts)) ++ " ROM files"
+            ++ " and " ++ show (length [f | (f, _) <- render o q sts, takeExtension f /= ".hs"]) ++ " ROM files"
             ++ (if qnet then ", " ++ (out </> "network.qnet") else "")
             ++ maybe "" (const (", " ++ (out </> "golden.txt") ++ " (CYCLES " ++ show (coreCycles o sts) ++ ")")) goldOut)
   where

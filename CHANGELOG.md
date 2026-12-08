@@ -10,6 +10,8 @@
 - A grouped layer whose weights are all 0 or ±2^j (a fixed basis, e.g. DCT kernels as depthwise
   3×3 + 1×1) gets its weights as constants in the logic; with one read per window
   (`--simd` k·k·C/G) the multiplications become wiring.
+- `generate` outside a checkout measures with fixfold-blocks >= 0.1.2 (the version with
+  `Blocks.Grouped` and `Blocks.Rom.vecRom`).
 
 ## 0.1.1.0 (2026-12-07)
 
