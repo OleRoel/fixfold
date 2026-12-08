@@ -1,6 +1,6 @@
 # Changelog of fixfold-blocks
 
-## Unreleased
+## 0.1.2.0 (2026-12-08)
 
 - `Blocks.Grouped`: a folded layer in which every output reads its own inputs of one beat
   through a constant gather table, for grouped and depthwise convolutions.

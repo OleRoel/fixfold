@@ -1,6 +1,13 @@
 # Changelog of fixfold
 
-## Unreleased
+## 0.2.0.0 (2026-12-08)
+
+Breaking change of the library (hence 0.2): the exported records `Onnx.Chain.Conv` and
+`Gen.Quant.QConv` have a new field for the groups (`cG`, `qcG`), and `Gen.Clash.Stage` has a new
+constructor `SGConv`; code that builds or matches them positionally needs the new field. The
+command line and the hashes of networks without groups are unchanged; network.qnet is now
+version 5, and `fixfold_conv2d` takes the groups, so generated C files and `fixfold_ops.h` must
+come from the same fixfold (as before, a hash check says so).
 
 - Grouped and depthwise convolutions (ONNX Conv with `group` > 1, any G that divides the input
   and output channels): reference model, hash (a new word 0x8C03, docs/formats.md; networks
