@@ -1,6 +1,6 @@
 cabal-version: 3.0
 name:          fixfold
-version:       0.1.1.0
+version:       0.2.0.0
 synopsis:      Compile ONNX models to bit-exact fixed-point hardware (Clash) and C
 description:
   fixfold reads a float ONNX neural network, quantizes it to fixed point (Q8.8
