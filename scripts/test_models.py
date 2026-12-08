@@ -23,7 +23,7 @@ Run in this repository's Python environment (pyproject.toml: torch, onnx, onnxru
 
 The trained MNIST models are not made here: tests/models/ (see its README.md).
 """
-import sys, os
+import math, sys, os
 import numpy as np
 import onnx
 from onnx import TensorProto, helper, numpy_helper
@@ -171,17 +171,19 @@ def model(name, nodes, inits, in_shape, out="logits", check=True):
         onnx.checker.check_model(m, full_check=True)
     return m
 
-def cnn(name, conv=None, pool=None, flat_input=False, chans=4):
+def cnn(name, conv=None, pool=None, flat_input=False, chans=4, c_in=1):
     """Reshape -> Conv 3x3 -> Relu -> MaxPool 2 -> Flatten -> Gemm 10, with extra Conv / MaxPool
-    attributes; valid ONNX (checked)."""
+    attributes; valid ONNX (checked) unless the groups do not divide the channels. The 784
+    inputs are c_in channels of a square image (c_in 1, 4, 16: 28x28, 14x14, 7x7)."""
     conv, pool = dict(conv or {}), dict(pool or {})
     rng = np.random.default_rng(1)
     groups = conv.get("group", 1)
-    c_in = groups  # one input channel per group
+    side = math.isqrt(784 // c_in)
+    assert c_in * side * side == 784
     pads = conv.get("pads", [0] * 4)  # [top, left, bottom, right]
     stride = conv.get("strides", [1, 1])[0]
     dil = conv.get("dilations", [1, 1])[0]
-    conv_side = (28 + pads[0] + pads[2] - (2 * dil + 1)) // stride + 1
+    conv_side = (side + pads[0] + pads[2] - (2 * dil + 1)) // stride + 1
     k, ps = pool.get("kernel_shape", [2, 2])[0], pool.get("strides", [2, 2])[0]
     ppads = pool.get("pads", [0] * 4)
     pool_side = (conv_side + ppads[0] + ppads[2] - k) // ps + 1
@@ -189,8 +191,8 @@ def cnn(name, conv=None, pool=None, flat_input=False, chans=4):
     pool.setdefault("kernel_shape", [2, 2])
     pool.setdefault("strides", [2, 2])
     f32 = np.float32
-    inits = {"shape": np.array([-1, c_in, 28, 28], np.int64),
-             "cw": rng.normal(size=(chans, c_in // groups, 3, 3)).astype(f32), "cb": np.zeros(chans, f32),
+    inits = {"shape": np.array([-1, c_in, side, side], np.int64),
+             "cw": rng.normal(size=(chans, max(1, c_in // groups), 3, 3)).astype(f32), "cb": np.zeros(chans, f32),
              "dw": rng.normal(size=(10, n)).astype(f32), "db": np.zeros(10, f32)}
     nodes = [helper.make_node("Reshape", ["x", "shape"], ["img"])] if not flat_input else []
     nodes += [
@@ -203,7 +205,7 @@ def cnn(name, conv=None, pool=None, flat_input=False, chans=4):
     if flat_input:  # Conv on [batch, 784]: invalid ONNX on purpose
         del inits["shape"]
         return model(name, nodes, inits, ["batch", 784], check=False)
-    return model(name, nodes, inits, ["batch", 784 * c_in])
+    return model(name, nodes, inits, ["batch", 784], check=c_in % groups == 0 and chans % groups == 0)
 
 def const(name, value):
     return helper.make_node("Constant", [], [name], value=numpy_helper.from_array(value, name + "_t"))
@@ -270,6 +272,9 @@ def variants(src, golden, out_dir):
     vs["bad_conv_pad"] = cnn("conv_pad", conv={"pads": [1, 1, 0, 0]})  # top / left only
     vs["bad_conv_stride"] = cnn("conv_stride", conv={"strides": [2, 2]})
     vs["bad_conv_dilation"] = cnn("conv_dilation", conv={"dilations": [2, 2]})
+    # groups that do not divide the input channels (4 in 3), the output channels (3 in 2)
+    vs["bad_conv_group_c"] = cnn("conv_group_c", conv={"group": 3}, c_in=4, chans=3)
+    vs["bad_conv_group_o"] = cnn("conv_group_o", conv={"group": 2}, c_in=4, chans=3)
     vs["bad_conv_flat"] = cnn("conv_flat", flat_input=True)
     vs["bad_pool_stride"] = cnn("pool_stride", pool={"strides": [1, 1]})
     vs["bad_pool_pad"] = cnn("pool_pad", pool={"pads": [1, 1, 1, 1]})

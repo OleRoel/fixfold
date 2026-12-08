@@ -45,7 +45,7 @@ data Blocks
 -- | The versions of fixfold-blocks that have Blocks.Measure and the blocks
 -- this fixfold generates code for.
 blocksBounds :: String
-blocksBounds = ">= 0.1.1 && < 0.2"
+blocksBounds = ">= 0.1.2 && < 0.2"
 
 -- | Without --blocks: the checkout's clash/ if generate runs in a checkout of
 -- this repository, else Hackage.

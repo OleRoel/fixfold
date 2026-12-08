@@ -3,7 +3,8 @@
 -- | Writes the generated part of a design (docs/design.md, "Decisions"): one Clash
 -- module with the top level, which wires the hand-written blocks of
 -- clash/src/Blocks in layer order, plus two ROM files per dense layer or
--- convolution.
+-- convolution (one, the biases, for a grouped convolution whose weights are
+-- constants in the module, see 'fixedWeights').
 --
 -- CNNs: a convolution becomes @slidingWindow |> dense |> act
 -- |> collect@, with @pad@ in front when it pads (its weights reordered to the window order of
@@ -265,7 +266,9 @@ pixelMajor c h w l = l {qW = U.generate (qOut l * n) w'}
 
 -- | Cycles between vectors of one layer without stalls (its throughput, see
 -- 'Blocks.Dense': the groups follow each other without a gap, and loading
--- overlaps with computing the vector before).
+-- overlaps with computing the vector before). For the folds of 'Blocks.Dense'
+-- (dense layers, convolutions); a grouped convolution's fold has the whole
+-- window as its input, so its cycles per window are 'groupedCycles'.
 cyclesPerVector :: Fold -> Int
 cyclesPerVector fd = max (fNf fd * (fNi fd * fPin fd `div` fS fd)) (fNi fd)
 
