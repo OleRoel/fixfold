@@ -256,7 +256,8 @@ golden path inPath (fmt, out) = do
       maybe (putStr text) (\o -> writeFile o text >> hPutStrLn stderr ("wrote " ++ o)) out
   where
     describeOp (QDense l) = "dense " ++ show (qIn l) ++ " -> " ++ show (qOut l) ++ " " ++ actName (qAct l)
-    describeOp (QConvOp c) = "conv " ++ show (qcK c) ++ "x" ++ show (qcK c) ++ (if qcP c > 0 then " pad " ++ show (qcP c) else "") ++ ", " ++ show (qcC c) ++ "x" ++ show (qcH c) ++ "x" ++ show (qcW c)
+    describeOp (QConvOp c) = "conv " ++ show (qcK c) ++ "x" ++ show (qcK c) ++ (if qcP c > 0 then " pad " ++ show (qcP c) else "")
+                             ++ (if qcG c > 1 then " group " ++ show (qcG c) else "") ++ ", " ++ show (qcC c) ++ "x" ++ show (qcH c) ++ "x" ++ show (qcW c)
                              ++ " -> " ++ show (qcO c) ++ " channels " ++ actName (qcAct c)
     describeOp (QPool c h w k) = "maxpool " ++ show k ++ "x" ++ show k ++ " on " ++ show c ++ "x" ++ show h ++ "x" ++ show w
 

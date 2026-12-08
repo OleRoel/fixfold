@@ -12,8 +12,9 @@
 -- multipliers saturates to 16 bits instead, so the outputs keep the range
 -- an argmax needs when B < 16 (the same as B for B = 16).
 --
--- A convolution computes the same per output pixel (sum over C x K x K,
--- inputs outside the image are 0: zero padding), max
+-- A convolution computes the same per output pixel (sum over C x K x K, or
+-- over the C/G channels of the output's group with G groups; inputs outside
+-- the image are 0: zero padding), max
 -- pooling takes the maximum of the integers ('QOp', 'forwardNet').
 module Gen.Quant
   ( Fmt (..)
@@ -91,8 +92,9 @@ data QLayer = QLayer
 data QConv = QConv
   { qcC, qcH, qcW, qcO, qcK :: !Int
   , qcP   :: !Int -- ^ zero padding on every side
+  , qcG   :: !Int -- ^ groups ('Onnx.Chain.cG')
   , qcAct :: !Act
-  , qcW_  :: !(U.Vector Int) -- ^ O x C x K x K
+  , qcW_  :: !(U.Vector Int) -- ^ O x (C/G) x K x K
   , qcB   :: !(U.Vector Int)
   }
   deriving (Show)
@@ -122,7 +124,7 @@ quantizeNet :: Fmt -> [Op] -> [QOp]
 quantizeNet f = map q
   where
     q (ODense l) = QDense (quantizeLayer f l)
-    q (OConv c) = QConvOp (QConv (cC c) (cH c) (cW c) (cO c) (cK c) (cP c) (cAct c) (U.map (toFixed f) (cWt c)) (U.map (toFixed f) (cB c)))
+    q (OConv c) = QConvOp (QConv (cC c) (cH c) (cW c) (cO c) (cK c) (cP c) (cG c) (cAct c) (U.map (toFixed f) (cWt c)) (U.map (toFixed f) (cB c)))
     q (OPool c h w k) = QPool c h w k
 
 -- | The network of operators on one input vector (raw values; images
@@ -135,17 +137,19 @@ forwardNet fmt@(Fmt bits f) ops x0 = foldl op x0 (zip [0 :: Int ..] ops)
     hasMac o = case o of QPool {} -> False; _ -> True
     sat li = satB (if li == lastMac then 16 else bits)
     op x (li, QDense l) = forwardWith (sat li) fmt [l] x
-    op x (li, QConvOp cv@(QConv c h w o k p act wt b)) =
+    op x (li, QConvOp cv@(QConv c h w o k p g act wt b)) =
       let (h', w') = (convOutH cv, convOutW cv)
+          cg = c `div` g -- input channels per group
        in U.generate (o * h' * w') $ \ix ->
             let (oc, r) = ix `divMod` (h' * w')
                 (y, xx) = r `divMod` w'
+                c0 = (oc `div` (o `div` g)) * cg -- first input channel of oc's group
                 -- input (ci, yy, xi) of the unpadded image; 0 outside it
                 px ci yy xi
                   | yy < 0 || yy >= h || xi < 0 || xi >= w = 0
                   | otherwise = U.unsafeIndex x ((ci * h + yy) * w + xi)
-                acc = sum [ U.unsafeIndex wt (((oc * c + ci) * k + i) * k + j) * px ci (y + i - p) (xx + j - p)
-                          | ci <- [0 .. c - 1], i <- [0 .. k - 1], j <- [0 .. k - 1] ]
+                acc = sum [ U.unsafeIndex wt (((oc * cg + ci) * k + i) * k + j) * px (c0 + ci) (y + i - p) (xx + j - p)
+                          | ci <- [0 .. cg - 1], i <- [0 .. k - 1], j <- [0 .. k - 1] ]
              in activate fmt act (sat li (((U.unsafeIndex b oc `shiftL` f) + acc) `shiftR` f))
     op x (_, QPool c h w k) =
       let (h', w') = (h `div` k, w `div` k)
@@ -248,13 +252,15 @@ actCode Tanh = 3
 -- | The hash of a network of operators (docs/formats.md, section 2). A dense
 -- chain hashes as 'netHash'; a convolution adds the words 0x8C01, C, H, W, O, K,
 -- activation, weights, biases (with padding p > 0: 0x8C02, C, H, W, O, K, p,
--- activation, ...), a pooling 0x8B01, C, H, W, K, so the hash changes with
--- every shape, parameter and the operator order.
+-- activation, ...; with groups G > 1: 0x8C03, C, H, W, O, K, p, G, activation,
+-- ...), a pooling 0x8B01, C, H, W, K, so the hash changes with every shape,
+-- parameter and the operator order.
 netHashOps :: Fmt -> [QOp] -> Word32
 netHashOps fmt ops = U.foldl' fnv16 2166136261 (U.fromList (fmtWords fmt ++ concatMap ws ops))
   where
     ws (QDense l) = [qIn l, qOut l, actCode (qAct l)] ++ U.toList (qW l) ++ U.toList (qB l)
-    ws (QConvOp (QConv c h w o k p act wt b))
+    ws (QConvOp (QConv c h w o k p g act wt b))
+      | g > 1 = [0x8C03, c, h, w, o, k, p, g, actCode act] ++ U.toList wt ++ U.toList b
       | p == 0 = [0x8C01, c, h, w, o, k, actCode act] ++ U.toList wt ++ U.toList b
       | otherwise = [0x8C02, c, h, w, o, k, p, actCode act] ++ U.toList wt ++ U.toList b
     ws (QPool c h w k) = [0x8B01, c, h, w, k]

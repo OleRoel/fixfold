@@ -1,5 +1,10 @@
 # Changelog of fixfold-blocks
 
+## Unreleased
+
+- `Blocks.Grouped`: a folded layer in which every output reads its own inputs of one beat
+  through a constant gather table, for grouped and depthwise convolutions.
+
 ## 0.1.1.0 (2026-12-07)
 
 - `Blocks.Measure`: cycle counts of a generated network (latency, throughput) and of its nn_core

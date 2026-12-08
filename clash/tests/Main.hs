@@ -8,8 +8,9 @@
 -- random stalls on both sides, the fixed-point helpers against the integer
 -- formulas of docs/formats.md (as Gen.Quant), the folded dense layer against the
 -- same formulas with random weights, and the CNN blocks (window, max pooling,
--- collect, convolution = window |> dense, a small CNN) against list
--- references of the same integer formulas.
+-- collect, convolution = window |> dense, a small CNN) and the grouped layer
+-- (random gather tables, a depthwise convolution) against list references of
+-- the same integer formulas.
 module Main (main) where
 
 import Clash.Prelude (KnownNat, Vec, natToNum, type (*), type (+), type (<=))
@@ -27,6 +28,7 @@ import Blocks.Act
 import Blocks.Dense
 import Blocks.Domain (Dom100)
 import Blocks.Fixed
+import Blocks.Grouped
 import Blocks.Rom (listRom)
 import Blocks.Sim
 import Blocks.Stream
@@ -347,6 +349,79 @@ convChecks seed = imageChecks "conv 3x3, 7x6x2 -> 4 (dense pe 2 x 2 groups, simd
     blk :: C.HiddenClockResetEnable Dom100 => Block Dom100 (Vec 2 Value) (Vec 4 Value)
     blk = slidingWindow @3 @7 @6 @2 |> dense @8 @1 @6 @3 @2 @2 (listRom wW) (listRom bW) |> actS relu |> collect @2 @2
 
+-- ---------------------------------------------------------------------------
+-- Grouped layer (Blocks.Grouped)
+
+-- | 'grouped' with a random gather table and random weights (n inputs per
+-- beat; nf groups of pe outputs, each of t * s products) on a few random beats,
+-- against the reference formula, under every stall scenario; plus, without
+-- stalls, nf * t cycles per beat.
+groupedChecks
+  :: forall n nf pe t s.
+     ( KnownNat n, KnownNat nf, KnownNat pe, KnownNat t, KnownNat s
+     , 1 <= n, 1 <= nf, 1 <= pe, 1 <= t, 1 <= s, KnownNat (GDepth t), 1 <= GDepth t )
+  => Int -> [Check]
+groupedChecks seed =
+  [ (printf "%s, stalls %d: outputs bit-exact" name sc, outputs tr == ref)
+  | (sc, pIdle, pRdy) <- scenarios
+  , let tr = run (bools (sc * 7 + seed) pIdle) (bools (sc * 13 + seed) pRdy) (40 * perBeat * nBeat + 200)
+  ]
+  ++ [ (printf "%s: no stalls, %d cycles per beat" name perBeat, gaps == replicate (nBeat - 1) perBeat)
+     , (printf "%s: hold rule" name, null (holdViolations t0)) ]
+  where
+    (n, nf, pe, t, s) = (natToNum @n, natToNum @nf, natToNum @pe, natToNum @t, natToNum @s) :: (Int, Int, Int, Int, Int)
+    nOut = nf * pe
+    nBeat = 6
+    perBeat = nf * t
+    name = printf "grouped %d -> %d (pe %d, t %d, s %d)" n nOut pe t s :: String
+    big = even seed
+    -- word g * t + r, position k * s + j: an input index and a weight
+    idx = chunks (pe * s) (take (nf * t * pe * s) (ints seed 0 (n - 1)))
+    wts = chunks (pe * s) (take (nf * t * pe * s) (ints (seed + 1) (if big then -32768 else -2048) (if big then 32767 else 2047)))
+    b = take nOut (ints (seed + 2) (-32768) 32767)
+    xs = chunks n (take (nBeat * n) (ints (seed + 3) (-4096) 4095))
+    ref =
+      [ [ refGather (b !! (g * pe + k)) [(wts !! (g * t + r') !! (k * s + j), x !! (idx !! (g * t + r') !! (k * s + j))) | r' <- [0 .. t - 1], j <- [0 .. s - 1]]
+        | g <- [0 .. nf - 1], k <- [0 .. pe - 1] ]
+      | x <- xs ]
+    refGather bo ps = sat16 (((bo `shiftL` 8) + sum [w' * x' | (w', x') <- ps]) `shiftR` 8)
+
+    table = vec (map (vec . map fromIntegral) idx) :: Vec (nf * t) (Vec (pe * s) (C.Index n))
+    wWords = map (vec . map fromIntegral) wts :: [Vec (pe * s) Value]
+    bWords = [vec [fromIntegral (b !! (g * pe + k)) | k <- [0 .. pe - 1]] | g <- [0 .. nf - 1]] :: [Vec pe Value]
+    beats = map (vec . map fromIntegral) xs :: [Vec n Value]
+
+    run idle ready cyc = runBlock @Dom100 (grouped @8 @n @nf @pe @t @s table (listRom wWords) (listRom bWords)) idle ready cyc beats
+    outputs tr = chunks nOut (map (fromIntegral :: Value -> Int) (concatMap C.toList (transferred tr)))
+
+    t0 = run [False] [True] (perBeat * nBeat + 50)
+    lastBeats = [k | (k, j) <- zip (findIndices isTransfer t0) [1 :: Int ..], j `mod` nf == 0]
+    isTransfer (d, r) = r && maybe False (const True) d
+    gaps = zipWith (-) (drop 1 lastBeats) lastBeats
+
+-- | Depthwise convolution 3x3 with channel multiplier 2 on a 6x5 image of 3
+-- channels -> 6 channels, ReLU: window |> grouped |> relu |> collect. Output
+-- o = 2 ch + m reads the 9 window inputs (i*3 + j)*3 + ch of its channel.
+-- pe 3 (outputs 0..2, then 3..5), t 3 reads of s 3: 2 * 3 = 6 cycles per window.
+depthwiseChecks :: Int -> [Check]
+depthwiseChecks seed = imageChecks "depthwise 3x3 x2, 6x5x3 -> 6 (grouped pe 3 x 2 groups, t 3, s 3)" blk imgs ref (3 * 12 * 6 + 60)
+  where
+    (c, mult, k, pe, t, s) = (3, 2, 3, 3, 3, 3) :: (Int, Int, Int, Int, Int, Int)
+    nOut = c * mult
+    nf = nOut `div` pe
+    (dw, b) = weights seed nOut (k * k) (if even seed then 32768 else 2048) -- dw[o][i*k + j]
+    -- input index and weight of output o, product p (p = r * s + j: tap (i, j') = p divMod k)
+    tap o p = ((p * c) + o `div` mult, dw !! o !! p)
+    table = vec [vec [fromIntegral (fst (tap (g * pe + kk) (r * s + j))) | kk <- [0 .. pe - 1], j <- [0 .. s - 1]] | g <- [0 .. nf - 1], r <- [0 .. t - 1]]
+    wW = [vec [fromIntegral (snd (tap (g * pe + kk) (r * s + j))) | kk <- [0 .. pe - 1], j <- [0 .. s - 1]] | g <- [0 .. nf - 1], r <- [0 .. t - 1]]
+    bW = [vec [fromIntegral (b !! (g * pe + kk)) | kk <- [0 .. pe - 1]] | g <- [0 .. nf - 1]]
+    -- the same as a dense convolution whose weights are zero outside the channel
+    full = [[if ch == o `div` mult then dw !! o !! pos else 0 | pos <- [0 .. k * k - 1], ch <- [0 .. c - 1]] | o <- [0 .. nOut - 1]]
+    imgs = images (seed + 2) 3 6 5 3 4096
+    ref = concatMap (refConv 3 6 5 full b (max 0)) imgs
+    blk :: C.HiddenClockResetEnable Dom100 => Block Dom100 (Vec 3 Value) (Vec 6 Value)
+    blk = slidingWindow @3 @6 @5 @3 |> grouped @8 @27 @2 @3 @3 @3 table (listRom wW) (listRom bW) |> actS relu |> collect @2 @3
+
 -- | A small CNN of every block: 1x10x10 -> conv 3 (4 ch, ReLU) -> 4x8x8 ->
 -- pool 2 -> 4x4x4 -> conv 3 (3 ch, ReLU) -> 3x2x2 -> pool 2 -> 3x1x1 -> dense
 -- 3 -> 2, against the chain of list references. The slowest block is the
@@ -420,6 +495,14 @@ main = do
           ++ convChecks 50                 -- saturating weights
           ++ convChecks 51
           ++ cnnChecks
+          --                 n  nf pe t  s
+          ++ groupedChecks @9  @1 @1 @9 @1 60  -- one output, serial
+          ++ groupedChecks @12 @2 @3 @2 @2 61  -- 6 outputs in 2 groups, s 2
+          ++ groupedChecks @27 @4 @6 @1 @3 62  -- one read per group
+          ++ groupedChecks @5  @3 @2 @4 @1 63  -- inputs read several times
+          ++ groupedChecks @72 @2 @12 @3 @3 64 -- saturating weights
+          ++ depthwiseChecks 65
+          ++ depthwiseChecks 66                -- saturating weights
   mapM_ (\(name, ok) -> do
            unless ok (modifyIORef failures (+ 1))
            putStrLn ((if ok then "ok    " else "FAIL  ") ++ name)) checks

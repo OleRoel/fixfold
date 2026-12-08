@@ -54,8 +54,8 @@ That is a compile error, not a simulation bug.
   same code through a USB webcam on a Raspberry Pi.
 
 **Scope and limits.** Supported: Gemm, MatMul, Add (as bias), Relu, LeakyRelu (alpha 2^-k),
-Sigmoid, Tanh, Conv (with padding), MaxPool, Flatten, Reshape, Identity, Dropout, and a final
-Softmax/LogSoftmax (dropped, because argmax does not change). The graph must be a chain:
+Sigmoid, Tanh, Conv (with padding, grouped and depthwise), MaxPool, Flatten, Reshape, Identity,
+Dropout, and a final Softmax/LogSoftmax (dropped, because argmax does not change). The graph must be a chain:
 no branches or residual connections yet. Quantization is post-training, from a float model;
 QDQ / QLinear nodes are not read. This is a research project, not a product.
 
@@ -91,6 +91,7 @@ make uno-camera-test # examples/uno_camera (Arduino Uno + OV7670 camera) on synt
 make pi-webcam-test # examples/pi_webcam (USB webcam, V4L2) on synthetic frames, native and aarch64
 make golden     # simulate the generated design against golden vectors (make golden-avalon: over the bus)
 make colour-test # colour input + Conv padding: test models, independent references, golden + golden-avalon (~3 min)
+make group-test # grouped and depthwise convolutions: the same for test models with Conv group > 1
 make inspect    # build and print the graph of the MNIST CNN (ONNX=... for another)
 ```
 

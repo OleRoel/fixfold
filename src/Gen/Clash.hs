@@ -7,7 +7,9 @@
 --
 -- CNNs: a convolution becomes @slidingWindow |> dense |> act
 -- |> collect@, with @pad@ in front when it pads (its weights reordered to the window order of
--- 'Blocks.Window'), max pooling @maxPool@; a dense layer after an image reads
+-- 'Blocks.Window'), a grouped convolution (group > 1, e.g. depthwise) the same with
+-- 'Blocks.Grouped.grouped' instead of @dense@ (every output reads only its group's
+-- inputs of the window, through a generated gather table), max pooling @maxPool@; a dense layer after an image reads
 -- one pixel (all channels) per beat, so its weight columns are reordered from
 -- ONNX's channel-major (c, y, x) to the stream's pixel-major (y, x, c). The
 -- cycle counts of a CNN are not computed here: 'Opts' takes them as measured
@@ -90,6 +92,13 @@ data Stage
     -- @[pad |>] slidingWindow |> dense@ with the layer in window order (k*k*c
     -- inputs, one output per channel); only the top-left (ho, wo) outputs are
     -- computed (the ones later layers use)
+  | SGConv Int Int Int Int Int (Int, Int) Int QLayer (U.Vector Int) Fold
+    -- ^ grouped convolution (G > 1) k, p, h, w, c, (ho, wo) as 'SConv', then G:
+    -- @[pad |>] slidingWindow |> grouped@. The layer has the L = k*k*c/G inputs of
+    -- one output (qIn = L, in the window order restricted to its channels), the
+    -- vector the window index of each of them (O x L, as the weights); the fold
+    -- is one beat of the whole window (fNi 1, fPin k*k*c), nf groups of pe, s of
+    -- the L inputs per cycle
   | SPool Int Int Int Int
     -- ^ max pooling k on an h x w image of c channels
 
@@ -106,6 +115,7 @@ macFolds sts = [fd | st <- sts, Just fd <- [foldOf st]]
   where
     foldOf (SDense _ fd) = Just fd
     foldOf (SConv _ _ _ _ _ _ _ fd) = Just fd
+    foldOf (SGConv _ _ _ _ _ _ _ _ _ fd) = Just fd
     foldOf SPool {} = Nothing
 
 -- | The stages of a network, with a fold for every dense layer and
@@ -149,6 +159,19 @@ plan o ops = do
         | otherwise -> do
             fd <- fold k l c pe s
             (SDense (pixelMajor c h w l) fd :) <$> go (k + 1) (Flat pe) fs' rest
+      (QConvOp cv, Img c h w, (pe, s) : fs') | qcG cv > 1 -> do
+        let kk = qcK cv
+            (l, idx) = groupedOrder cv
+            nIn = qIn l
+            n = kk * kk * c
+        when (pe < 1 || s < 1) $ Left (layerName k ++ ": pe and --simd must be at least 1")
+        when (nIn `mod` s /= 0) $
+          Left (layerName k ++ ": --simd " ++ show s ++ " does not divide the " ++ show nIn ++ " inputs of each output of the grouped convolution (choose one of "
+                ++ intercalate ", " (map show (divisors nIn)) ++ ")")
+        when (qOut l `mod` pe /= 0) $
+          Left (layerName k ++ ": pe = " ++ show pe ++ " does not divide " ++ show (qOut l) ++ " outputs (choose one of "
+                ++ intercalate ", " (map show (divisors (qOut l))) ++ ")")
+        (SGConv kk (qcP cv) h w c (nh, nw) (qcG cv) l idx (Fold 1 n (qOut l `div` pe) pe s) :) <$> go (k + 1) (Img (qcO cv) nh nw) fs' rest
       (QConvOp cv, Img c h w, (pe, s) : fs') -> do
         let kk = qcK cv
             l = windowOrder cv
@@ -175,7 +198,10 @@ plan o ops = do
           Left (layerName k ++ ": pe = " ++ show pe ++ " does not divide " ++ show (qOut l) ++ " outputs (choose one of "
                 ++ intercalate ", " (map show (divisors (qOut l))) ++ ")")
       | otherwise = Right (Fold (qIn l `div` pin) pin (qOut l `div` pe) pe s)
-    divisors n = [d | d <- [1 .. n], n `mod` d == 0]
+
+-- | The divisors of n (the choices an error message on a fold offers).
+divisors :: Int -> [Int]
+divisors n = [d | d <- [1 .. n], n `mod` d == 0]
 
 -- | Per operator the (rows, columns) of its output that later layers use,
 -- from the end: a dense layer uses its whole input image, a k x k pooling
@@ -201,7 +227,7 @@ needed = snd . foldr step (Nothing, [])
 -- | A convolution as a dense layer on its windows: input (i*k + j)*c + ch
 -- (window order of 'Blocks.Window') from ONNX's weight [o][ch][i][j].
 windowOrder :: QConv -> QLayer
-windowOrder (QConv c _ _ o k _ act wt b) = QLayer n o act (U.generate (o * n) w') b
+windowOrder (QConv c _ _ o k _ _ act wt b) = QLayer n o act (U.generate (o * n) w') b
   where
     n = k * k * c
     w' ix =
@@ -209,6 +235,21 @@ windowOrder (QConv c _ _ o k _ act wt b) = QLayer n o act (U.generate (o * n) w'
           (pos, ch) = col `divMod` c
           (i, j) = pos `divMod` k
        in wt U.! (((oc * c + ch) * k + i) * k + j)
+
+-- | A grouped convolution (G groups) on its windows: output oc reads the
+-- L = k*k*(C/G) inputs of its group, in window order (position major, its
+-- channels minor): input e = pos*(C/G) + cl of oc is window index
+-- pos*C + c0 + cl (c0 the group's first channel), its weight ONNX's
+-- [oc][cl][i][j] (pos = i*k + j). Returns the layer (qIn = L) and the window
+-- indices (O x L).
+groupedOrder :: QConv -> (QLayer, U.Vector Int)
+groupedOrder (QConv c _ _ o k _ g act wt b) = (QLayer l o act (U.generate (o * l) w') b, U.generate (o * l) ix)
+  where
+    cg = c `div` g
+    l = k * k * cg
+    split i = let (oc, e) = i `divMod` l; (pos, cl) = e `divMod` cg in (oc, pos, cl)
+    w' i = let (oc, pos, cl) = split i; (ii, jj) = pos `divMod` k in wt U.! (((oc * cg + cl) * k + ii) * k + jj)
+    ix i = let (oc, pos, cl) = split i in pos * c + (oc `div` (o `div` g)) * cg + cl
 
 -- | A dense layer after an image: input (y*w + x)*c + ch of the stream
 -- (pixel major) from ONNX's Flatten order ch*h*w + y*w + x.
@@ -327,7 +368,19 @@ describeStage k st = case st of
       ++ show (cyclesPerVector fd) ++ " cycles per pixel, " ++ show (ho * wo) ++ " pixels"
       ++ (let (fh, fw) = (h + 2 * p - kk + 1, w + 2 * p - kk + 1)
            in if (ho, wo) /= (fh, fw) then " (of " ++ show (fh * fw) ++ ": the rest is not used)" else "")
+  SGConv kk p h w c (ho, wo) g l _ fd ->
+    layerName k ++ ": conv " ++ show kk ++ "x" ++ show kk ++ padText p ++ " group " ++ show g ++ ", " ++ show c ++ "x" ++ show h ++ "x" ++ show w
+      ++ " -> " ++ show (qOut l) ++ "x" ++ show ho ++ "x" ++ show wo ++ " " ++ actName (qAct l) ++ ", pe " ++ show (fPe fd) ++ " x " ++ show (fNf fd)
+      ++ " groups, simd " ++ show (fS fd) ++ " of " ++ show (qIn l) ++ " inputs (" ++ show (fPe fd * fS fd) ++ " MACs), "
+      ++ show (groupedCycles l fd) ++ " cycles per pixel, " ++ show (ho * wo) ++ " pixels"
+      ++ (let (fh, fw) = (h + 2 * p - kk + 1, w + 2 * p - kk + 1)
+           in if (ho, wo) /= (fh, fw) then " (of " ++ show (fh * fw) ++ ": the rest is not used)" else "")
   SPool kk h w c -> "maxpool " ++ show kk ++ "x" ++ show kk ++ " on " ++ show c ++ "x" ++ show h ++ "x" ++ show w
+
+-- | Cycles per window of a grouped convolution ('Blocks.Grouped'): nf groups of
+-- t = L / s reads.
+groupedCycles :: QLayer -> Fold -> Int
+groupedCycles l fd = fNf fd * (qIn l `div` fS fd)
 
 -- | " pad p" for a padded convolution.
 padText :: Int -> String
@@ -347,6 +400,7 @@ render o ops sts =
     macs = [(l, fd) | st <- sts, Just (l, fd) <- [mac st]]
     mac (SDense l fd) = Just (l, fd)
     mac (SConv _ _ _ _ _ _ l fd) = Just (l, fd)
+    mac (SGConv _ _ _ _ _ _ _ l _ fd) = Just (l, fd)
     mac SPool {} = Nothing
     layers = map fst macs
     folds = map snd macs
@@ -426,11 +480,13 @@ render o ops sts =
     -- stream's pixel-major (InPlane, see the generated comment)
     inPlane = case sts of
       SConv _ _ h w c _ _ _ : _ | c > 1 -> h * w
+      SGConv _ _ h w c _ _ _ _ _ : _ | c > 1 -> h * w
       SPool _ h w c : _ | c > 1 -> h * w
       _ -> 0 :: Int
     (inBeats, inWidth) = case sts of
       SDense _ fd : _ -> (fNi fd, fPin fd)
       SConv _ _ h w c _ _ _ : _ -> (h * w, c)
+      SGConv _ _ h w c _ _ _ _ _ : _ -> (h * w, c)
       SPool _ h w c : _ -> (h * w, c)
       [] -> error "render: no layers"
     acts = map qAct layers
@@ -446,13 +502,28 @@ render o ops sts =
         , tableName a ++ " = $(listToVecTH ([" ++ intercalate ", " (map show (U.toList tb)) ++ "] :: [" ++ valT ++ "]))" ]
       | a <- tableActs, Just tb <- [actTable fmt a] ]
     isLeaky a = case a of LeakyReLU _ -> True; _ -> False
+    -- the convolutions (ordinary and grouped): k, p, h, w, c, (ho, wo), fold
+    convs = [(kk, p, h, w, c, hw, fd) | st <- sts, Just (kk, p, h, w, c, hw, fd) <- [convOf st]]
+    convOf st = case st of
+      SConv kk p h w c hw _ fd -> Just (kk, p, h, w, c, hw, fd)
+      SGConv kk p h w c hw _ _ _ fd -> Just (kk, p, h, w, c, hw, fd)
+      _ -> Nothing
     windowImports =
-      [ n | (n, used) <- [ ("collect", or [fNf fd > 1 | SConv _ _ _ _ _ _ _ fd <- sts]), ("maxPool", or [True | SPool {} <- sts])
-                         , ("pad", or [p > 0 | SConv _ p _ _ _ _ _ _ <- sts])
-                         , ("slidingWindow", or [not (cropped st) | st@SConv {} <- sts])
-                         , ("slidingWindowCrop", or [cropped st | st@SConv {} <- sts]) ], used ]
-    cropped (SConv kk p h w _ (ho, wo) _ _) = (ho, wo) /= (h + 2 * p - kk + 1, w + 2 * p - kk + 1)
-    cropped _ = False
+      [ n | (n, used) <- [ ("collect", or [fNf fd > 1 | (_, _, _, _, _, _, fd) <- convs]), ("maxPool", or [True | SPool {} <- sts])
+                         , ("pad", or [p > 0 | (_, p, _, _, _, _, _) <- convs])
+                         , ("slidingWindow", or [not (cropped st) | st <- sts, Just _ <- [convOf st]])
+                         , ("slidingWindowCrop", or [cropped st | st <- sts, Just _ <- [convOf st]]) ], used ]
+    cropped st = case convOf st of
+      Just (kk, p, h, w, _, (ho, wo), _) -> (ho, wo) /= (h + 2 * p - kk + 1, w + 2 * p - kk + 1)
+      Nothing -> False
+    groupedUsed = or [True | SGConv {} <- sts]
+    gatherName k = "gather" ++ show k
+    gatherLines = concat
+      [ [ ""
+        , "-- | " ++ layerName k ++ ": the window index of every product (Blocks.Grouped's gather table)."
+        , gatherName k ++ " :: Vec " ++ show (nf * t) ++ " (Vec " ++ show (pe * sd) ++ " (Index " ++ show n ++ "))"
+        , gatherName k ++ " = unconcatI (map fromIntegral $(listToVecTH ([" ++ intercalate ", " (map show (gatherTable l idx fd)) ++ "] :: [Int])))" ]
+      | (k, SGConv _ _ _ _ _ _ _ l idx fd@(Fold _ n nf pe sd)) <- numbered, let t = qIn l `div` sd ]
     inT = "Vec " ++ show inWidth ++ " " ++ valT
     outT = "Vec " ++ show (fPe lastF) ++ " Value"
 
@@ -478,8 +549,9 @@ render o ops sts =
          , ""
          ]
       ++ [ "import Blocks.Act (" ++ intercalate ", " actImports ++ ")" | not (null actImports) ]
-      ++ [ "import Blocks.Dense (" ++ (if bits == 16 then "dense" else "denseB") ++ ")"
-         , "import Blocks.Domain (Dom100)"
+      ++ [ "import Blocks.Dense (" ++ (if bits == 16 then "dense" else "denseB") ++ ")" ]
+      ++ [ "import Blocks.Grouped (" ++ (if bits == 16 then "grouped" else "groupedB") ++ ")" | groupedUsed ]
+      ++ [ "import Blocks.Domain (Dom100)"
          , "import Blocks.Fixed (Value)"
          , "import Blocks.Rom (blobRom, " ++ (if bits == 16 then "loadRom" else "loadRomB") ++ ")"
          , "import Blocks.Stream (Block, (|>))"
@@ -491,6 +563,7 @@ render o ops sts =
          ]
       ++ stageLines
       ++ tableLines
+      ++ gatherLines
       ++ [ ""
          , "-- | The network hash (docs/formats.md, section 2; the hash line of a golden file)."
          , "netHash :: Integer"
@@ -561,6 +634,10 @@ render o ops sts =
             [ "-- " ++ layerName k ++ ": conv " ++ show kk ++ "x" ++ show kk ++ padText p ++ ", " ++ show c ++ "x" ++ show h ++ "x" ++ show w
                 ++ " -> " ++ show (qOut l) ++ "x" ++ show ho ++ "x" ++ show wo ++ ", " ++ actName (qAct l) ++ ", pe " ++ show (fPe fd) ++ ", simd "
                 ++ show (fS fd) ++ ", " ++ show (fPe fd * fS fd) ++ " MACs, " ++ show (cyclesPerVector fd) ++ " cycles per pixel" ]
+          SGConv kk p h w c (ho, wo) g l _ fd ->
+            [ "-- " ++ layerName k ++ ": conv " ++ show kk ++ "x" ++ show kk ++ padText p ++ " group " ++ show g ++ ", " ++ show c ++ "x" ++ show h ++ "x" ++ show w
+                ++ " -> " ++ show (qOut l) ++ "x" ++ show ho ++ "x" ++ show wo ++ ", " ++ actName (qAct l) ++ ", pe " ++ show (fPe fd) ++ ", simd "
+                ++ show (fS fd) ++ " of " ++ show (qIn l) ++ ", " ++ show (fPe fd * fS fd) ++ " MACs, " ++ show (groupedCycles l fd) ++ " cycles per pixel" ]
           SPool kk h w c -> ["-- maxpool " ++ show kk ++ "x" ++ show kk ++ " on " ++ show c ++ "x" ++ show h ++ "x" ++ show w]
       | (k, st) <- numbered ]
 
@@ -577,6 +654,14 @@ render o ops sts =
             ++ (if cropped st then " @" ++ show ho ++ " @" ++ show wo else "") ]
           ++ denseLines "  |> " k l fd
           ++ ["  |> collect @" ++ show (fNf fd) ++ " @" ++ show (fPe fd) | fNf fd > 1]
+      SGConv kk p h w c (ho, wo) _ l _ fd ->
+        [ "  " ++ (if first then "" else "|> ") ++ "pad @" ++ show p ++ " @" ++ show h ++ " @" ++ show w ++ " @" ++ show c | p > 0 ]
+          ++
+        [ "  " ++ (if first && p == 0 then "" else "|> ")
+            ++ (if cropped st then "slidingWindowCrop @" else "slidingWindow @") ++ show kk ++ " @" ++ show (h + 2 * p) ++ " @" ++ show (w + 2 * p) ++ " @" ++ show c
+            ++ (if cropped st then " @" ++ show ho ++ " @" ++ show wo else "") ]
+          ++ groupedLines k l fd
+          ++ ["  |> collect @" ++ show (fNf fd) ++ " @" ++ show (fPe fd) | fNf fd > 1]
       SPool kk h w c ->
         ["  " ++ (if first then "" else "|> ") ++ "maxPool @" ++ show kk ++ " @" ++ show h ++ " @" ++ show w ++ " @" ++ show c]
 
@@ -587,18 +672,41 @@ render o ops sts =
       , "      (blobRom $(" ++ romSplice ++ show (pe * s) ++ " " ++ show (romName k "weights") ++ "))"
       , "      (blobRom $(" ++ romSplice ++ show pe ++ " " ++ show (romName k "biases") ++ "))"
       ]
-      ++ case qAct l of
-        Linear -> []
-        ReLU -> ["  |> actS relu"]
-        LeakyReLU sh -> ["  |> actS (leakyRelu @" ++ show sh ++ ")"]
-        a -> ["  |> actS (lutAct @" ++ show (oFrac o) ++ " " ++ (if outBits == bits then tableName a else "(map resize " ++ tableName a ++ ")") ++ ")"]
+      ++ actLines k l
       where
         -- the last layer saturates to 16 bits (Gen.Quant.forwardNet)
         outBits = if k == lastMacK then 16 else bits
         denseCall
           | bits == 16 = "dense @" ++ show (oFrac o)
           | otherwise = "denseB @" ++ show (oFrac o) ++ " @" ++ show bits ++ " @" ++ show outBits
-        romSplice = if bits == 16 then "loadRom " else "loadRomB " ++ show bits ++ " "
+
+    -- Blocks.Grouped on the window: n window values, nf groups of pe, t reads of s
+    groupedLines :: Int -> QLayer -> Fold -> [String]
+    groupedLines k l (Fold _ n nf pe s) =
+      [ "  |> " ++ call ++ " @" ++ show n ++ " @" ++ show nf ++ " @" ++ show pe ++ " @" ++ show (qIn l `div` s) ++ " @" ++ show s
+          ++ " " ++ gatherName k
+      , "      (blobRom $(" ++ romSplice ++ show (pe * s) ++ " " ++ show (romName k "weights") ++ "))"
+      , "      (blobRom $(" ++ romSplice ++ show pe ++ " " ++ show (romName k "biases") ++ "))"
+      ]
+      ++ actLines k l
+      where
+        outBits = if k == lastMacK then 16 else bits
+        call
+          | bits == 16 = "grouped @" ++ show (oFrac o)
+          | otherwise = "groupedB @" ++ show (oFrac o) ++ " @" ++ show bits ++ " @" ++ show outBits
+
+    romSplice = if bits == 16 then "loadRom " else "loadRomB " ++ show bits ++ " "
+
+    -- the activation after layer k
+    actLines :: Int -> QLayer -> [String]
+    actLines k l =
+      case qAct l of
+        Linear -> []
+        ReLU -> ["  |> actS relu"]
+        LeakyReLU sh -> ["  |> actS (leakyRelu @" ++ show sh ++ ")"]
+        a -> ["  |> actS (lutAct @" ++ show (oFrac o) ++ " " ++ (if outBits == bits then tableName a else "(map resize " ++ tableName a ++ ")") ++ ")"]
+      where
+        outBits = if k == lastMacK then 16 else bits
 
     -- ROM layouts of Blocks.Dense: weights g * nIn/s + c -> W[g*pe + k][c*s + j] (k-major),
     -- biases g -> b[g*pe + k]
@@ -606,6 +714,9 @@ render o ops sts =
       romFile (pe * s)
         [ [qW l U.! ((g * pe + k) * qIn l + c * s + j) | k <- [0 .. pe - 1], j <- [0 .. s - 1]]
         | g <- [0 .. nf - 1], c <- [0 .. qIn l `div` s - 1] ]
+    -- the gather table of a grouped convolution, in the weights' layout (Blocks.Grouped)
+    gatherTable l idx (Fold _ _ nf pe s) =
+      [idx U.! ((g * pe + k) * qIn l + c * s + j) | g <- [0 .. nf - 1], c <- [0 .. qIn l `div` s - 1], k <- [0 .. pe - 1], j <- [0 .. s - 1]]
     biasRom l (Fold _ _ nf pe _) =
       romFile pe [[qB l U.! (g * pe + k) | k <- [0 .. pe - 1]] | g <- [0 .. nf - 1]]
 

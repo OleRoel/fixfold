@@ -21,7 +21,8 @@
 -- >  Conv                                2-D, square kernel, stride 1, zero padding
 -- >                                      p < k on all four sides (pads [p,p,p,p] or
 -- >                                      auto_pad SAME_* with odd k), no dilation,
--- >                                      group 1, constant weights
+-- >                                      constant weights; group G dividing C and O
+-- >                                      (G = C: depthwise)
 -- >  Relu / LeakyRelu after Conv         its activation
 -- >  MaxPool                             square kernel = stride, no padding, floor
 -- >  Flatten (axis 1), Reshape [n, k]    image -> features (channel-major)
@@ -78,8 +79,10 @@ data Conv = Conv
   , cO   :: !Int       -- ^ output channels
   , cK   :: !Int       -- ^ kernel size
   , cP   :: !Int       -- ^ zero padding on every side (0 .. K-1)
+  , cG   :: !Int       -- ^ groups (ONNX group): output o sees input channels
+                       -- (o div (O/G)) * (C/G) .. + C/G - 1; 1 = an ordinary convolution
   , cAct :: !Act
-  , cWt  :: !(U.Vector Double) -- ^ O x C x K x K (ONNX order)
+  , cWt  :: !(U.Vector Double) -- ^ O x (C/G) x K x K (ONNX order)
   , cB   :: !(U.Vector Double) -- ^ O
   }
   deriving (Show)
@@ -213,11 +216,14 @@ step consts st@(St rank feat img layers lastDense notes) (ix, cur, (n, lastIx)) 
         _ -> Left (describe n ++ ": only a reshape to [batch, features] or [batch, C, H, W] is supported, not " ++ show shape)
     "Conv" -> do
       (c, h, w) <- image
-      unless (attrI "group" 1 == 1) $ Left (describe n ++ ": only group = 1 is supported")
+      let g = attrI "group" 1
+      unless (g >= 1 && c `mod` g == 0) $
+        Left (describe n ++ ": group " ++ show g ++ " does not divide the " ++ show c ++ " input channels")
       wt <- constIn 1
       (o, k) <- case tDims wt of
-        [o, c', k, k'] | c' == c, k == k' -> Right (o, k)
-        ds -> Left (describe n ++ ": weight shape " ++ show ds ++ " does not fit a " ++ show (c, h, w) ++ " image with a square kernel")
+        [o, c', k, k'] | c' * g == c, k == k', o `mod` g == 0 -> Right (o, k)
+        ds -> Left (describe n ++ ": weight shape " ++ show ds ++ " does not fit a " ++ show (c, h, w) ++ " image with a square kernel"
+                    ++ (if g > 1 then " and group " ++ show g ++ " (O divisible by it, C/" ++ show g ++ " input channels each)" else ""))
       checkInts "kernel_shape" [k, k] [k, k]
       checkInts "strides" [1, 1] [1, 1]
       checkInts "dilations" [1, 1] [1, 1]
@@ -228,7 +234,7 @@ step consts st@(St rank feat img layers lastDense notes) (ix, cur, (n, lastIx)) 
         b : _ | not (null b) -> constIn 2 >>= broadcast o
         _ -> Right (U.replicate o 0)
       let (h', w') = (h + 2 * p - k + 1, w + 2 * p - k + 1)
-      Right (St 4 (Just (o * h' * w')) (Just (o, h', w')) (OConv (Conv c h w o k p Linear (tVals wt) bias) : layers) True notes)
+      Right (St 4 (Just (o * h' * w')) (Just (o, h', w')) (OConv (Conv c h w o k p g Linear (tVals wt) bias) : layers) True notes)
     "MaxPool" -> do
       (c, h, w) <- image
       k <- case lookup "kernel_shape" (nAttrs n) of

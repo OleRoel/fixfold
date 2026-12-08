@@ -52,7 +52,7 @@ CLASH_EXTS = BinaryLiterals ConstraintKinds DataKinds DeriveAnyClass DeriveGener
              TemplateHaskell TupleSections TypeApplications TypeFamilies TypeOperators
 GHC_CLASH = cd clash && cabal exec -v0 -- ghc -O1 -Wall $(addprefix -X,$(CLASH_EXTS))
 
-.PHONY: help build test example-vhdl generate gen-vhdl golden golden-avalon colour-test c-test c-avr-test c-install-test uno-camera uno-camera-test pi-webcam pi-webcam-test check-core check-model ref-check ref-check-bits bits-test inspect inspect-all clean
+.PHONY: help build test example-vhdl generate gen-vhdl golden golden-avalon colour-test group-test c-test c-avr-test c-install-test uno-camera uno-camera-test pi-webcam pi-webcam-test check-core check-model ref-check ref-check-bits bits-test inspect inspect-all clean
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | sort | awk 'BEGIN {FS = ":.*?## "}; {printf "\033[36m%-30s\033[0m %s\n", $$1, $$2}'
@@ -125,10 +125,10 @@ golden-avalon: generate $(GOLDEN) ## Bus-level golden test of the generated NNCo
 # ---- Test models with random weights (scripts/test_models.py) ----
 # c1 3x16x16 pad 1, c2 3x15x15 5x5 pad 2 with crop, c1_same = c1 with auto_pad SAME_UPPER,
 # l18 / l32 (a small colour CNN on 18x18 / 32x32), leaky3 / sigmoid / tanh (784-64-10 MLPs), sigout (a
-# sigmoid on the outputs). Golden files:
+# sigmoid on the outputs), dw / gc / dct (depthwise and grouped convolutions, group-test). Golden files:
 # fixfold's reference model on the script's input vectors; ref-check compares every golden
 # file with the script's independent numpy integer model.
-TM_RANDOM = c1 c2 c1_same l18 l32 leaky3 sigmoid tanh sigout
+TM_RANDOM = c1 c2 c1_same l18 l32 leaky3 sigmoid tanh sigout dw gc dct
 
 $(addprefix $(TM_DIR)/,$(addsuffix .onnx,$(TM_RANDOM))) &: scripts/test_models.py
 	$(PY) scripts/test_models.py models $(TM_DIR)
@@ -162,7 +162,7 @@ ref-check-bits: build $(addprefix $(TM_DIR)/golden_,$(addsuffix .txt,$(TM_RANDOM
 # The generated hardware with values narrower than 16 bits (generate --bits): make golden and
 # golden-avalon per run model:BITS-FRAC:simd ("-" = default folds), against the golden files of
 # ref-check-bits. sigout: a table activation on the 16-bit outputs.
-BITS_RUNS = mnist_mlp:8-4:- mnist_cnn:8-4:9,8,1 c2:8-4:25,6,1 sigout:8-4:- l18:8-3:-
+BITS_RUNS = mnist_mlp:8-4:- mnist_cnn:8-4:9,8,1 c2:8-4:25,6,1 sigout:8-4:- l18:8-3:- dct:8-4:9,9,3,1
 
 bits-test: ref-check-bits ## The generated hardware in narrower formats (BITS_RUNS): make golden and golden-avalon
 	@for r in $(BITS_RUNS); do \
@@ -191,19 +191,39 @@ colour-test: $(addprefix $(COLOUR_DIR)/golden_,c1.txt c2.txt c1_same.txt) ## Col
 	@for r in $(COLOUR_RUNS); do 	  m=$${r%%:*}; s=$${r#*:}; a=$$([ "$$s" = - ] || echo "--simd $$s"); 	  echo "== $$m, $${a:-default folds}"; 	  for t in golden golden-avalon; do 	    log=$(COLOUR_DIR)/log-$$m-$$s-$$t.txt; 	    if $(MAKE) -s --no-print-directory $$t ONNX=$(COLOUR_DIR)/$$m.onnx GOLDEN=$(COLOUR_DIR)/golden_$$m.txt 	         GEN_DIR=build/gen-colour GEN_ARGS="$$a" > $$log 2>&1; 	    then grep -E '^(no stalls|random stalls|cycle counts|plain|bus gaps|START while)' $$log | sed 's/^/  /'; 	    else tail -20 $$log; echo "FAIL ($$log)"; exit 1; fi; 	  done; 	done
 	@echo "colour-test: PASS"
 
+# ---- Grouped and depthwise convolutions (Blocks.Grouped; docs/design.md, "Convolutions") ----
+# Each run is model:simd ("-" = default folds). A grouped convolution's --simd divides the inputs
+# of one output (k*k*C/G: 9 for the depthwise 3x3 of dw and dct, 27 and 9 in gc).
+GROUP_RUNS = dw:- dw:9,6,1 gc:- gc:27,9,1 dct:- dct:9,9,3,1 dct:3,3,24,1
+
+group-test: $(addprefix $(TM_DIR)/golden_,dw.txt gc.txt dct.txt) ## Grouped / depthwise convolutions: reference model vs numpy/onnxruntime, then make golden and golden-avalon per GROUP_RUNS
+	@for m in dw gc dct; do $(PY) scripts/test_models.py check $(TM_DIR)/$$m.onnx $(TM_DIR)/golden_$$m.txt || exit 1; done
+	@for r in $(GROUP_RUNS); do \
+	  m=$${r%%:*}; s=$${r#*:}; a=$$([ "$$s" = - ] || echo "--simd $$s"); \
+	  echo "== $$m, $${a:-default folds}"; \
+	  for t in golden golden-avalon; do \
+	    log=$(TM_DIR)/log-$$m-$$s-$$t.txt; \
+	    if $(MAKE) -s --no-print-directory $$t ONNX=$(TM_DIR)/$$m.onnx GOLDEN=$(TM_DIR)/golden_$$m.txt \
+	         GEN_DIR=build/gen-group GEN_ARGS="$$a" > $$log 2>&1; \
+	    then grep -E '^(no stalls|random stalls|cycle counts|plain|bus gaps|START while)' $$log | sed 's/^/  /'; \
+	    else tail -20 $$log; echo "FAIL ($$log)"; exit 1; fi; \
+	  done; \
+	done
+	@echo "group-test: PASS"
+
 # ---- The C target (Gen.C; docs/design.md, "C target") ----
 # Each model: fixfold c, then tests/c/check.c with the generated net.c against a golden file,
 # natively (CC) and for aarch64 (CROSS_CC, run under QEMU; skipped if either is missing).
 # Entries are name:model:golden; ref-check (a prerequisite) has compared every golden file with
 # the numpy integer model.
 C_DIR    = build/c
-C_MODELS = $(foreach m,c1 c2 l18 l32,$(m):$(TM_DIR)/$(m).onnx:$(TM_DIR)/golden_$(m).txt) \
+C_MODELS = $(foreach m,c1 c2 l18 l32 dw gc dct,$(m):$(TM_DIR)/$(m).onnx:$(TM_DIR)/golden_$(m).txt) \
            cnn:$(CNN_ONNX):$(CNN_GOLDEN) \
            mlp:$(MLP_ONNX):$(MLP_GOLDEN) \
            $(foreach m,leaky3 sigmoid tanh,$(m):$(TM_DIR)/$(m).onnx:$(TM_DIR)/golden_$(m).txt) \
            $(C_MODELS_BITS)
 # streamed (fixfold c --stream, NAME_row): the networks with convolutions, in 16 bits and narrower
-C_STREAM_MODELS = $(foreach m,c1 c2 c1_same l18 l32,$(m)_st:$(TM_DIR)/$(m).onnx:$(TM_DIR)/golden_$(m).txt) \
+C_STREAM_MODELS = $(foreach m,c1 c2 c1_same l18 l32 dw gc dct,$(m)_st:$(TM_DIR)/$(m).onnx:$(TM_DIR)/golden_$(m).txt) \
                   cnn_st:$(CNN_ONNX):$(CNN_GOLDEN) \
                   $(foreach m,mnist_cnn c2,$(m)_q44_st:$(call tm_onnx,$(m)):build/bits/golden_$(m)_8-4.txt) \
                   l18_q53_st:$(TM_DIR)/l18.onnx:build/bits/golden_l18_8-3.txt

@@ -71,6 +71,7 @@ library
                    Blocks.Act
                    Blocks.Rom
                    Blocks.Dense
+                   Blocks.Grouped
                    Blocks.Window
                    Blocks.Avalon
                    Blocks.Sim
