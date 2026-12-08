@@ -7,6 +7,9 @@
   without groups keep their hashes), network.qnet version 5, the C target (`fixfold_conv2d`
   takes the groups) and the hardware (`Blocks.Grouped` of fixfold-blocks, each output reads only
   its group's inputs). Tested with three new test models (`make group-test`).
+- A grouped layer whose weights are all 0 or ±2^j (a fixed basis, e.g. DCT kernels as depthwise
+  3×3 + 1×1) gets its weights as constants in the logic; with one read per window
+  (`--simd` k·k·C/G) the multiplications become wiring.
 
 ## 0.1.1.0 (2026-12-07)
 

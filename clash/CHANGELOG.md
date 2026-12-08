@@ -4,6 +4,8 @@
 
 - `Blocks.Grouped`: a folded layer in which every output reads its own inputs of one beat
   through a constant gather table, for grouped and depthwise convolutions.
+- `Blocks.Rom.vecRom`: a ROM of constants in logic (no block RAM); with one word the block
+  multiplies by constants.
 
 ## 0.1.1.0 (2026-12-07)
 

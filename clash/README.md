@@ -17,7 +17,7 @@ same integers as fixfold's reference model and its C target.
 | `Blocks.Stream` | Valid/ready streams between blocks and register slices |
 | `Blocks.Fixed` | Fixed-point arithmetic, bit-exact with the reference model and the C target |
 | `Blocks.Act` | Activations (ReLU, LeakyReLU, Sigmoid/Tanh tables) and their stream block |
-| `Blocks.Rom` | Weight and bias ROMs: synthesisable, or a plain list in tests |
+| `Blocks.Rom` | Weight and bias ROMs: synthesisable (block RAM, or constants in logic), or a plain list in tests |
 | `Blocks.Dense` | The folded dense layer (ONNX Gemm) |
 | `Blocks.Grouped` | A folded layer whose outputs read only some inputs of a beat (grouped and depthwise convolutions) |
 | `Blocks.Window` | CNN image streams: padding, sliding windows, max pooling |

@@ -111,6 +111,11 @@ An image stream carries one pixel per beat (all channels), in raster order. A co
   read. The pipeline after a read and the arithmetic are those of `dense`.
   A depthwise 3×3 followed by a 1×1 convolution is the separable form of a convolution whose
   kernels are combinations of a few fixed patterns (for example the low DCT frequencies).
+  If all weights of a grouped layer are 0 or ±2^j (such fixed patterns: ones, gradients), the
+  generator writes them into the module as constants (`Blocks.Rom.vecRom`, no weight ROM file).
+  With `--simd` k·k·C/G and `--pe` O (one read per window) every multiplier has one constant
+  weight, which synthesis reduces to wiring and a negation: only the adders remain. With more
+  reads the weights are a small table in logic, the multipliers stay.
 - `maxPool` keeps one row of partial maxima; rows and columns that do not fill a window are
   dropped (floor).
 - **Used region:** the generator computes backwards which rows and columns each operator's

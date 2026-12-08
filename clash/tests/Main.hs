@@ -9,7 +9,7 @@
 -- formulas of docs/formats.md (as Gen.Quant), the folded dense layer against the
 -- same formulas with random weights, and the CNN blocks (window, max pooling,
 -- collect, convolution = window |> dense, a small CNN) and the grouped layer
--- (random gather tables, a depthwise convolution) against list references of
+-- (random gather tables, a depthwise convolution, a fixed basis from vecRom) against list references of
 -- the same integer formulas.
 module Main (main) where
 
@@ -29,7 +29,7 @@ import Blocks.Dense
 import Blocks.Domain (Dom100)
 import Blocks.Fixed
 import Blocks.Grouped
-import Blocks.Rom (listRom)
+import Blocks.Rom (listRom, vecRom)
 import Blocks.Sim
 import Blocks.Stream
 import Blocks.Window
@@ -422,6 +422,38 @@ depthwiseChecks seed = imageChecks "depthwise 3x3 x2, 6x5x3 -> 6 (grouped pe 3 x
     blk :: C.HiddenClockResetEnable Dom100 => Block Dom100 (Vec 3 Value) (Vec 6 Value)
     blk = slidingWindow @3 @6 @5 @3 |> grouped @8 @27 @2 @3 @3 @3 table (listRom wW) (listRom bW) |> actS relu |> collect @2 @3
 
+-- | A depthwise convolution with a fixed basis (ones, x and y gradient: weights
+-- 0, +-1) from 'vecRom': all products in one read (one weight word, constants),
+-- and in 3 groups of 3 reads (a table of 9 words).
+basisChecks :: Int -> [Check]
+basisChecks seed =
+  imageChecks "fixed basis 3x3 x3, 6x5x3 -> 9 (vecRom, one word: pe 9, t 1, s 9)" blk1 imgs ref (3 * 30 + 60)
+    ++ imageChecks "fixed basis 3x3 x3, 6x5x3 -> 9 (vecRom, 9 words: pe 3 x 3 groups, t 3, s 3)" blk3 imgs ref (3 * 12 * 9 + 60)
+  where
+    (c, mult, k) = (3, 3, 3) :: (Int, Int, Int)
+    nOut = c * mult
+    basis = [[1, 1, 1, 1, 1, 1, 1, 1, 1], [-1, 0, 1, -1, 0, 1, -1, 0, 1], [-1, -1, -1, 0, 0, 0, 1, 1, 1]]
+    dw = [map (* 256) (basis !! (o `mod` mult)) | o <- [0 .. nOut - 1]]
+    b = snd (weights seed nOut 1 2)
+    tap o p = ((p * c) + o `div` mult, dw !! o !! p)
+    tables :: Int -> Int -> Int -> ([[Int]], [[Int]])
+    tables pe t s =
+      ( [[fst (tap (g * pe + kk) (r * s + j)) | kk <- [0 .. pe - 1], j <- [0 .. s - 1]] | g <- [0 .. nOut `div` pe - 1], r <- [0 .. t - 1]]
+      , [[snd (tap (g * pe + kk) (r * s + j)) | kk <- [0 .. pe - 1], j <- [0 .. s - 1]] | g <- [0 .. nOut `div` pe - 1], r <- [0 .. t - 1]] )
+    bW :: C.KnownNat p => Int -> [Vec p Value]
+    bW pe = [vec [fromIntegral (b !! (g * pe + kk)) | kk <- [0 .. pe - 1]] | g <- [0 .. nOut `div` pe - 1]]
+    full = [[if ch == o `div` mult then dw !! o !! pos else 0 | pos <- [0 .. k * k - 1], ch <- [0 .. c - 1]] | o <- [0 .. nOut - 1]]
+    imgs = images (seed + 2) 3 6 5 3 4096
+    ref = concatMap (refConv 3 6 5 full b id) imgs
+    (t1, w1) = tables 9 1 9
+    (t3, w3) = tables 3 3 3
+    blk1, blk3 :: C.HiddenClockResetEnable Dom100 => Block Dom100 (Vec 3 Value) (Vec 9 Value)
+    blk1 = slidingWindow @3 @6 @5 @3
+      |> grouped @8 @27 @1 @9 @1 @9 (vec (map (vec . map fromIntegral) t1)) (vecRom (vec (map (vec . map fromIntegral) w1))) (listRom (bW 9))
+    blk3 = slidingWindow @3 @6 @5 @3
+      |> grouped @8 @27 @3 @3 @3 @3 (vec (map (vec . map fromIntegral) t3)) (vecRom (vec (map (vec . map fromIntegral) w3))) (listRom (bW 3))
+      |> collect @3 @3
+
 -- | A small CNN of every block: 1x10x10 -> conv 3 (4 ch, ReLU) -> 4x8x8 ->
 -- pool 2 -> 4x4x4 -> conv 3 (3 ch, ReLU) -> 3x2x2 -> pool 2 -> 3x1x1 -> dense
 -- 3 -> 2, against the chain of list references. The slowest block is the
@@ -503,6 +535,7 @@ main = do
           ++ groupedChecks @72 @2 @12 @3 @3 64 -- saturating weights
           ++ depthwiseChecks 65
           ++ depthwiseChecks 66                -- saturating weights
+          ++ basisChecks 67
   mapM_ (\(name, ok) -> do
            unless ok (modifyIORef failures (+ 1))
            putStrLn ((if ok then "ok    " else "FAIL  ") ++ name)) checks
