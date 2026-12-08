@@ -112,10 +112,12 @@ An image stream carries one pixel per beat (all channels), in raster order. A co
   A depthwise 3×3 followed by a 1×1 convolution is the separable form of a convolution whose
   kernels are combinations of a few fixed patterns (for example the low DCT frequencies).
   If all weights of a grouped layer are 0 or ±2^j (such fixed patterns: ones, gradients), the
-  generator writes them into the module as constants (`Blocks.Rom.vecRom`, no weight ROM file).
-  With `--simd` k·k·C/G and `--pe` O (one read per window) every multiplier has one constant
-  weight, which synthesis reduces to wiring and a negation: only the adders remain. With more
-  reads the weights are a small table in logic, the multipliers stay.
+  generator uses `groupedFixed` and writes the weights into the module as constant shift codes
+  (no weight ROM file). A product is the input shifted and perhaps negated, computed in the
+  cycle of its read together with the sum over S; only that sum is registered (`grouped`
+  registers the selected inputs, the products and their sum). With `--simd` k·k·C/G (one read
+  per window) the shifts are constant: wiring and adders. With more reads they are selected by
+  the read (a small shifter per product), still without multipliers.
 - `maxPool` keeps one row of partial maxima; rows and columns that do not fill a window are
   dropped (floor).
 - **Used region:** the generator computes backwards which rows and columns each operator's
