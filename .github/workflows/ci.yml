@@ -1,0 +1,83 @@
+# SPDX-FileCopyrightText: 2026 Ole Roel
+# SPDX-License-Identifier: Apache-2.0 WITH AdditionRef-fixfold-output-exception
+#
+# The fast tests on every pull request and push to main (README, "Tests"):
+#   make test        simulation tests of the Clash blocks (clash/tests)
+#   make check-model importer + quantization against the MLP golden file, the ONNX variants
+#   make c-test      the test models' golden files against the numpy integer model
+#                    (ref-check, ref-check-bits), then the generated C natively, from C++
+#                    and on aarch64 under QEMU
+# Not here: the simulations of generated designs (golden, golden-avalon, group-test,
+# bits-test, colour-test: long), Quartus (check-core) and the board.
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: GHC and cabal (versions of tested-with)
+        id: haskell
+        uses: haskell-actions/setup@v2
+        with:
+          ghc-version: "9.10.3"
+          cabal-version: "3.16.1.0"
+
+      - name: uv (Python of the tests, CPU-only PyTorch; pyproject.toml, uv.lock)
+        uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+
+      - name: aarch64 cross compiler and QEMU (c-test)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu qemu-user-static
+
+      - name: Build plan
+        run: |
+          cabal update
+          cabal build all --dry-run
+
+      - name: Cache of the cabal store and dist-newstyle
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ steps.haskell.outputs.cabal-store }}
+            dist-newstyle
+          key: cabal-${{ runner.os }}-ghc-9.10.3-${{ hashFiles('dist-newstyle/cache/plan.json') }}-${{ hashFiles('**/*.hs', '**/*.cabal') }}
+          restore-keys: |
+            cabal-${{ runner.os }}-ghc-9.10.3-${{ hashFiles('dist-newstyle/cache/plan.json') }}-
+            cabal-${{ runner.os }}-ghc-9.10.3-
+
+      - name: Dependencies
+        run: cabal build all --only-dependencies
+
+      - name: Python environment
+        run: uv sync --locked
+
+      - name: Build
+        run: make build
+
+      - name: Clash block tests
+        run: make test
+
+      - name: Importer and quantization (check-model)
+        run: make check-model
+
+      - name: Reference checks and generated C (ref-check, ref-check-bits, c-test)
+        run: make c-test
