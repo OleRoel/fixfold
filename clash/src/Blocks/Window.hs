@@ -36,12 +36,17 @@ import Blocks.Stream (Block)
 -- | Sliding k x k window over an h x w image of c channels: one output beat
 -- per output pixel ((h-k+1) x (w-k+1) per image, raster order).
 --
--- A shift register holds the last (k-1) * w + k pixels, the newest at index
--- 0, so the pixel i rows and j columns before the newest is at i * w + j.
--- After the pixel (y, x) has been shifted in, the window of output pixel
--- (y-k+1, x-k+1) is complete when y >= k-1 and x >= k-1. Border pixels only
--- fill the register. One pixel per cycle; ready to upstream is low only while
--- an output beat waits to be taken. Registers: ((k-1) * w + k) * c values.
+-- Line buffer in block RAM: one word per column x holds the pixels of
+-- column x in the k-1 rows above the current one (newest row first). When
+-- the pixel (y, x) is taken, its column (the pixel and the word of x) is
+-- shifted into k x k window registers and written back without its oldest
+-- row; the RAM reads the column of the next pixel a cycle ahead (its
+-- address is the column position, which only moves when a pixel is
+-- taken). After the pixel (y, x) the window of output pixel (y-k+1, x-k+1)
+-- is complete when y >= k-1 and x >= k-1. Border pixels only fill the
+-- buffers. One pixel per cycle; ready to upstream is low only while an
+-- output beat waits to be taken. Registers: k * k * c values (and the
+-- output beat); block RAM: w words of (k-1) * c values.
 slidingWindow
   :: forall k h w c a dom.
      (HiddenClockResetEnable dom, KnownNat k, KnownNat h, KnownNat w, KnownNat c, 1 <= k, 1 <= h, 1 <= w, k <= h, k <= w, NFDataX a, Num a)
@@ -61,29 +66,37 @@ slidingWindowCrop
      , 1 <= k, 1 <= h, 1 <= w, k <= h, k <= w, 1 <= ho, 1 <= wo, ho + k <= h + 1, wo + k <= w + 1
      , NFDataX a, Num a )
   => Block dom (Vec c a) (Vec (k * k * c) a)
-slidingWindowCrop (inp, rdy) = unbundle (mealy step s0 (bundle (inp, rdy)))
+slidingWindowCrop (inp, rdy) = (out, up)
   where
-    s0 :: (Vec ((k - 1) * w + k) (Vec c a), Index h, Index w, Maybe (Vec (k * k * c) a))
-    s0 = (repeat (repeat 0), 0, 0, Nothing)
+    -- column x of the k-1 rows above, newest row first
+    line :: Signal dom (Vec (k - 1) (Vec c a))
+    line = blockRam (repeat (repeat (repeat 0)) :: Vec w (Vec (k - 1) (Vec c a))) rdAddr wr
+    (out, up, rdAddr, wr) = unbundle (mealy step s0 (bundle (inp, rdy, line)))
 
-    step (sr, y, x, o) (i, r) = ((sr', y', x', o'), (o, up))
+    -- window columns, the newest at index 0; element i of a column is the
+    -- pixel i rows above the newest row
+    s0 :: (Vec k (Vec k (Vec c a)), Index h, Index w, Maybe (Vec (k * k * c) a))
+    s0 = (repeat (repeat (repeat 0)), 0, 0, Nothing)
+
+    step (cols, y, x, o) (i, r, above) = ((cols', y', x', o'), (o, room, x', wrOp))
       where
-        up = isNothing o || r
+        room = isNothing o || r
         kept = if isJust o && r then Nothing else o
-        (sr', y', x', o') = case i of
-          Just v | up ->
-            let srN = v +>> sr
+        (cols', y', x', o', wrOp) = case i of
+          Just v | room ->
+            let col = v :> above
+                colsN = col +>> cols
                 k1 = natToNum @k - 1 :: Int
                 full = fromEnum y >= k1 && fromEnum x >= k1
                        && fromEnum y - k1 < natToNum @ho && fromEnum x - k1 < natToNum @wo
                 -- window element (i, j): the pixel (k-1-i) rows and (k-1-j) columns back
-                win = concat (concat (map (\ii -> map (\jj -> srN !! ((k1 - fromEnum ii) * natToNum @w + (k1 - fromEnum jj))) indicesI) (indicesI @k)))
+                win = concat (concat (map (\ii -> map (\jj -> (colsN !! (k1 - fromEnum jj)) !! (k1 - fromEnum ii)) indicesI) (indicesI @k)))
                 (yN, xN)
                   | x /= maxBound = (y, x + 1)
                   | y /= maxBound = (y + 1, 0)
                   | otherwise = (0, 0)
-             in (srN, yN, xN, if full then Just win else kept)
-          _ -> (sr, y, x, kept)
+             in (colsN, yN, xN, if full then Just win else kept, Just (x, init col))
+          _ -> (cols, y, x, kept, Nothing)
 
 -- | Zero padding: an h x w image of c channels becomes (h+2p) x (w+2p),
 -- with p rows / columns of zero pixels on every side (ONNX Conv pads

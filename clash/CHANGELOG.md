@@ -1,5 +1,11 @@
 # Changelog of fixfold-blocks
 
+## Unreleased
+
+- `Blocks.Window.slidingWindow` / `slidingWindowCrop`: the rows above the current one in a line
+  buffer in block RAM (w words of (k-1)·c values) instead of a shift register of
+  ((k-1)·w + k)·c values; registers: the k × k window. Same outputs and timing.
+
 ## 0.1.2.0 (2026-12-08)
 
 - `Blocks.Grouped`: a folded layer in which every output reads its own inputs of one beat

@@ -94,7 +94,8 @@ An image stream carries one pixel per beat (all channels), in raster order. A co
 ```
 
 - `pad` puts a border of p zero pixels around the image without taking input beats.
-- `slidingWindow` keeps the last `(k-1)·w + k` pixels in a shift register and emits one beat per
+- `slidingWindow` keeps the k-1 rows above the current one in a line buffer in block RAM (one
+  word of (k-1)·c values per column) and the k × k window in registers, and emits one beat per
   output pixel with its k·k·c inputs.
 - `dense` is the same folded dense block, applying the same weights to every window (the
   generator reorders the ONNX weights `[o][c][i][j]` to the window order). No new arithmetic,
@@ -127,8 +128,10 @@ An image stream carries one pixel per beat (all channels), in raster order. A co
 - A dense layer after the last image operator reads the stream's pixel-major order; the
   generator permutes its weight columns from ONNX's channel-major order.
 
-The window registers stay small for the image sizes in scope (a few kbit at 32 × 32); large
-images would need line buffers in block RAM.
+The line buffers grow with the row width, the registers do not: k·k·c values per window, so
+wide images cost block RAM, not logic. (Until fixfold-blocks 0.1.2 the window was a shift
+register of `(k-1)·w + k` pixels; on the 28 × 28 DCT network of SiliconBrain the line buffers
+save about 930 ALMs and 3,600 registers of the core for 8 RAM blocks.)
 
 ### Activations (`Blocks.Act`)
 
@@ -318,6 +321,5 @@ layer to 8 bits as well would give 85.5 % (MLP) and 79.3 % (CNN): the logits tie
   a dense network (an MLP) has no rows to stream, and its weights are the larger part anyway.
 - The Avalon wrapper takes at most 1024 inputs (a wider register map would be an interface
   change); the C target has no such limit.
-- Window shift registers, not line buffers: fine for small images, not for whole camera frames.
 - Likely next: BatchNorm folded into Conv at export, stride 2 and residual Add when a model needs
   them, QDQ import, Sigmoid / Tanh tables in block RAM.
