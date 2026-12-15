@@ -1,6 +1,6 @@
 # Changelog of fixfold-blocks
 
-## Unreleased
+## 0.1.3.0 (2026-12-15)
 
 - `Blocks.Window.slidingWindow` / `slidingWindowCrop`: the rows above the current one in a line
   buffer in block RAM (w words of (k-1)·c values) instead of a shift register of
