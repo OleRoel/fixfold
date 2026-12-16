@@ -76,6 +76,13 @@ _Static_assert((-1 >> 1) == -1 && ((int32_t)-1 >> 1) == -1 && ((int64_t)-1 >> 1)
 #define FIXFOLD_RESTRICT restrict
 #endif
 
+/* Storage of the generated NAME.c's buffers and counters: static, one call at a time. With
+ * -DFIXFOLD_STATE='static _Thread_local' (C11) every thread has its own, so threads can run
+ * the network at the same time (the weights stay shared constants). */
+#ifndef FIXFOLD_STATE
+#define FIXFOLD_STATE static
+#endif
+
 /* gcc, clang: always inlined, and "unused" (no warning where a file uses only some of them, or
  * for the header alone); MSVC: __forceinline; others: static inline */
 #if defined(__GNUC__)
