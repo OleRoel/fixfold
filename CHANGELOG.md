@@ -1,5 +1,13 @@
 # Changelog of fixfold
 
+## Unreleased
+
+- C target: the buffers and counters of the generated `NAME.c` are declared `FIXFOLD_STATE`
+  (`static` unless defined). Built with `-DFIXFOLD_STATE='static _Thread_local'`, every thread
+  has its own, so several threads can run the network at the same time (e.g. the windows of an
+  image with OpenMP). `make c-test` runs every model on 4 threads at once (`tests/c/threads.c`).
+  The generated code is otherwise unchanged; `fixfold_ops.h` has a new hash.
+
 ## 0.2.0.0 (2026-12-08)
 
 Breaking change of the library (hence 0.2): the exported records `Onnx.Chain.Conv` and

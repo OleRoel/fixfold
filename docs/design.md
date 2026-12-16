@@ -190,6 +190,11 @@ run.
   message. Convolutions sum each output in registers on AVR (`FIXFOLD_CONV_DIRECT`), and `NAME.c`
   raises itself to `-O3` there (`#pragma GCC optimize`): with the Arduino IDE's `-Os` the MNIST CNN
   takes 20.3 M cycles, with the pragma 5.2 M, for 2 KB more flash.
+- The buffers and counters of `NAME.c` are `FIXFOLD_STATE` (`fixfold_ops.h`: `static` unless
+  defined), so one call runs at a time. `-DFIXFOLD_STATE='static _Thread_local'` gives every
+  thread its own (C11), and threads can run the network at the same time; the weights stay shared
+  constants. `make c-test` checks that with 4 threads (`tests/c/threads.c`; with plain `static`
+  the same test gets no vector right).
 - `fixfold c` prints the memory a network takes: constants (flash on AVR), static buffers, and the
   caller's input and output.
 - **Streaming** (`fixfold c --stream`): `NAME_row(row, out)` instead of `NAME_forward`, the image fed

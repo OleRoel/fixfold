@@ -7,6 +7,7 @@
 #   fixfold c MODEL.onnx --out OUTDIR/NAME           net.c, net.h, fixfold_ops.h (Gen.C), in the
 #                                                    format of GOLDEN.txt (its frac and bits lines)
 #   CC -Werror ... check.c net.c, run on GOLDEN.txt       native
+#   CC -DFIXFOLD_STATE='static _Thread_local' threads.c   4 threads at once, native
 #   CXX link.cpp + net.o (CC), first vector of GOLDEN.txt  C++ (net.h's extern "C"), if CXX is found
 #   CROSS_CC -static ..., run under QEMU on GOLDEN.txt    aarch64 (the Raspberry Pi), if both exist
 #
@@ -44,6 +45,14 @@ if $CC $flags -I"$out" -o "$out/check" "$here/check.c" "$out/net.c"; then
   result "native: " "$out/check" "$golden"
 else
   echo "$name native:  build failed  FAIL"
+  status=1
+fi
+
+# shellcheck disable=SC2086
+if $CC $flags "-DFIXFOLD_STATE=static _Thread_local" -pthread -I"$out" -o "$out/threads" "$here/threads.c" "$out/net.c"; then
+  result "threads:" "$out/threads" "$golden"
+else
+  echo "$name threads: build failed  FAIL"
   status=1
 fi
 

@@ -353,7 +353,8 @@ renderC stream name sourceName fmt@(Fmt bits frac) ops = [(name ++ ".h", header)
           ++ [ " * the values are " ++ show bits ++ " bit wide, in " ++ vt ++ " (" ++ valT ++ "; inputs must be in that range),"
              | bits /= 16 ]
           ++ [ " * the outputs 16 bit, as the last layer saturates to 16 bits." | bits /= 16 ]
-          ++ [ " * In and out must not overlap. It uses static buffers: one network, one call at a time. Build " ++ name ++ ".c as C,"
+          ++ [ " * In and out must not overlap. It uses static buffers: one network, one call at a time (built"
+             , " * with -DFIXFOLD_STATE='static _Thread_local': one call at a time per thread). Build " ++ name ++ ".c as C,"
              , " * with " ++ opsFile ++ " (the operators) in the same directory."
              , " */"
              , "#ifndef " ++ up ++ "_H"
@@ -483,8 +484,8 @@ renderC stream name sourceName fmt@(Fmt bits frac) ops = [(name ++ ".h", header)
           ++ ["#define " ++ acc32Name ++ " 0" | acc32Size > 0]
           ++ ["#define " ++ acc64Name ++ " 0" | acc64Size > 0]
           ++ ["#else" | acc32Size + acc64Size > 0]
-          ++ ["static int32_t " ++ acc32Name ++ "[" ++ show acc32Size ++ "];" | acc32Size > 0]
-          ++ ["static int64_t " ++ acc64Name ++ "[" ++ show acc64Size ++ "];" | acc64Size > 0]
+          ++ ["FIXFOLD_STATE int32_t " ++ acc32Name ++ "[" ++ show acc32Size ++ "];" | acc32Size > 0]
+          ++ ["FIXFOLD_STATE int64_t " ++ acc64Name ++ "[" ++ show acc64Size ++ "];" | acc64Size > 0]
           ++ ["#endif" | acc32Size + acc64Size > 0]
 
     forwardCode =
@@ -492,9 +493,9 @@ renderC stream name sourceName fmt@(Fmt bits frac) ops = [(name ++ ".h", header)
         [ "/* scratch of fixfold_conv2d: the zero-padded input of the largest padded layer */"
         | padSize > 0
         ]
-          ++ ["static " ++ vt ++ " " ++ padName ++ "[" ++ show padSize ++ "];" | padSize > 0]
+          ++ ["FIXFOLD_STATE " ++ vt ++ " " ++ padName ++ "[" ++ show padSize ++ "];" | padSize > 0]
           ++ ["/* intermediate values: operator k writes buffer k % 2 */" | not (null bufs)]
-          ++ ["static " ++ t ++ " " ++ bufName a ++ "[" ++ show n ++ "];" | (a, (t, n)) <- zip [0 :: Int ..] bufs]
+          ++ ["FIXFOLD_STATE " ++ t ++ " " ++ bufName a ++ "[" ++ show n ++ "];" | (a, (t, n)) <- zip [0 :: Int ..] bufs]
           ++ ["" | not (null bufs)]
           ++ [ "void " ++ name ++ "_forward(const " ++ valT ++ " *in, int16_t *out)"
              , "{"
@@ -540,8 +541,8 @@ renderC stream name sourceName fmt@(Fmt bits frac) ops = [(name ++ ".h", header)
     streamCode =
       unlines $
         ["/* streaming state: a few rows per layer */"]
-          ++ ["static " ++ t ++ " " ++ arrName what ++ "[" ++ show n ++ "];" | (t, n, what) <- streamArrays fmt ops]
-          ++ ["static int " ++ rowsName ++ "; /* input rows of this image so far */", ""]
+          ++ ["FIXFOLD_STATE " ++ t ++ " " ++ arrName what ++ "[" ++ show n ++ "];" | (t, n, what) <- streamArrays fmt ops]
+          ++ ["FIXFOLD_STATE int " ++ rowsName ++ "; /* input rows of this image so far */", ""]
           ++ concatMap stage (reverse [0 .. sd])
           ++ [ "int " ++ name ++ "_row(const " ++ valT ++ " *row, int16_t *out)"
              , "{"
@@ -575,8 +576,8 @@ renderC stream name sourceName fmt@(Fmt bits frac) ops = [(name ++ ".h", header)
             let wp = w + 2 * p
                 a32 = acc32 fmt (QConvOp cv)
              in [ "/* " ++ show k ++ ": " ++ describe (ops !! k) ++ ": a window of " ++ show kk ++ " rows */"
-                , "static int " ++ pName k ++ ";" ]
-                  ++ ["static int " ++ nName k ++ ";" | p > 0]
+                , "FIXFOLD_STATE int " ++ pName k ++ ";" ]
+                  ++ ["FIXFOLD_STATE int " ++ nName k ++ ";" | p > 0]
                   ++ [ "static void " ++ pushName k ++ "(const void *row)"
                      , "{"
                      , "    fixfold_win_push(" ++ intercalate ", " [arrName ("window " ++ show k), show (inB k), show c, show kk, show w, show p, "row"] ++ ");"
@@ -605,7 +606,7 @@ renderC stream name sourceName fmt@(Fmt bits frac) ops = [(name ++ ".h", header)
           QPool c h w kk ->
             let pool = arrName ("pool " ++ show k)
              in [ "/* " ++ show k ++ ": " ++ describe (ops !! k) ++ ": one output row */"
-                , "static int " ++ nName k ++ ";"
+                , "FIXFOLD_STATE int " ++ nName k ++ ";"
                 , "static void " ++ sName k ++ "(const void *row)"
                 , "{"
                 , "    const int r = " ++ nName k ++ "++;"
@@ -623,7 +624,7 @@ renderC stream name sourceName fmt@(Fmt bits frac) ops = [(name ++ ".h", header)
                 accArgs = if a32 then ["1", sums, "0"] else ["0", "0", sums]
                 dstK = if k == lastK then arrName "result" else arrName ("tail " ++ show (0 :: Int))
              in [ "/* " ++ show k ++ ": " ++ describe (ops !! k) ++ ": partial sums, row by row */"
-                , "static int " ++ nName k ++ ";"
+                , "FIXFOLD_STATE int " ++ nName k ++ ";"
                 , "static void " ++ sName k ++ "(const void *row)"
                 , "{"
                 , "    fixfold_dense_row(" ++ intercalate ", " ([ "row", show (inB k), "&" ++ wName k ++ "[0][0]", show i, show o, show h, show w, show c, nName k] ++ accArgs) ++ ");"
