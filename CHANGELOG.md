@@ -1,6 +1,9 @@
 # Changelog of fixfold
 
-## Unreleased
+## 0.2.1.0 (2026-12-16)
+
+No change to the library API, the command line or the hashes of networks; fixfold-blocks is
+unchanged (still >= 0.1.2 && < 0.2).
 
 - C target: the buffers and counters of the generated `NAME.c` are declared `FIXFOLD_STATE`
   (`static` unless defined). Built with `-DFIXFOLD_STATE='static _Thread_local'`, every thread
