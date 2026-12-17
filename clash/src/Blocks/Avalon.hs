@@ -44,7 +44,7 @@
 -- i div plane of pixel i mod plane (ONNX's channel-major order), stream value
 -- (i mod plane) * pin + i div plane (one pixel of pin channels per beat), so
 -- bank (pixel mod 2) * pin + channel, row pixel div 2. Two consecutive inputs
--- still land in two different banks. With p = 2 pixels per beat ('Blocks.Pair';
+-- still land in two different banks. With p pixels per beat ('Blocks.Wide';
 -- pin = p * channels, p = plane / ni) the same with 2p pixels per row: bank
 -- (pixel mod 2p) * channels + channel, row pixel div 2p.
 -- After START the beats are read in order and sent to the network through a
@@ -191,7 +191,7 @@ nnCoreAvalon hdr net addr _rd wr wdata = readdata
         rowOf i
           | plane == 0 = i `div` nBanks
           | otherwise = (i `mod` plane) `div` (2 * perBeat)
-        -- pixels per input beat (1 or 2; used only if plane > 0)
+        -- pixels per input beat (1, 2 or 4; used only if plane > 0)
         perBeat = max 1 (plane `div` natToNum @ni) :: Unsigned 16
         wr1 i v = Just (rowAddr (sFill s) (rowOf i), v)
         -- a single write, or a packed one (two consecutive inputs: two different banks)

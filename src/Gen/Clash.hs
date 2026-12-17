@@ -105,24 +105,28 @@ data Stage
     -- the L inputs per cycle
   | SPool Int Int Int Int
     -- ^ max pooling k on an h x w image of c channels
-  | SPair Stage
-    -- ^ a convolution or 2 x 2 max pooling at the network's input that takes two
-    -- pixels per beat ('Blocks.Pair'): the convolution with two copies of its
+  | SWide Int Stage
+    -- ^ a convolution or 2 x 2 max pooling at the network's input that takes p (2 or 4)
+    -- pixels per beat ('Blocks.Wide'): the convolution with p copies of its
     -- multipliers, the pooling back to one pixel per beat
 
 -- | Where the stream stands between two stages: flat beats of a width, or an
 -- image (c channels per pixel beat, h x w).
 data Shape = Flat Int | Img Int Int Int
 
--- | The stage without its 'SPair'.
+-- | The stage without its 'SWide'.
 single :: Stage -> Stage
-single st = case st of SPair s -> s; _ -> st
+single st = case st of SWide _ s -> s; _ -> st
 
 isPool :: Stage -> Bool
 isPool st = case single st of SPool {} -> True; _ -> False
 
-isPair :: Stage -> Bool
-isPair st = case st of SPair _ -> True; _ -> False
+-- | The pixels per beat a stage takes (1 without 'SWide').
+pixels :: Stage -> Int
+pixels st = case st of SWide p _ -> p; _ -> 1
+
+isWide :: Stage -> Bool
+isWide st = pixels st > 1
 
 isCnn :: [Stage] -> Bool
 isCnn = any (\st -> case st of SDense {} -> False; _ -> True)
@@ -135,12 +139,12 @@ macFolds sts = [fd | st <- sts, Just fd <- [foldOf st]]
     foldOf (SConv _ _ _ _ _ _ _ fd) = Just fd
     foldOf (SGConv _ _ _ _ _ _ _ _ _ fd) = Just fd
     foldOf SPool {} = Nothing
-    foldOf (SPair st) = foldOf st
+    foldOf (SWide _ st) = foldOf st
 
--- | The multipliers of the widest layer (pe * simd; twice that for a
--- convolution that takes two pixels per beat).
+-- | The multipliers of the widest layer (pe * simd; p times that for a
+-- convolution that takes p pixels per beat).
 macLanes :: [Stage] -> Int
-macLanes sts = maximum (1 : [(if isPair st then 2 else 1) * fPe fd * fS fd | st <- sts, fd <- macFolds [st]])
+macLanes sts = maximum (1 : [pixels st * fPe fd * fS fd | st <- sts, fd <- macFolds [st]])
 
 -- | The stages of a network, with a fold for every dense layer and
 -- convolution (in order: --pe and --simd give one value per such layer).
@@ -157,7 +161,7 @@ plan o ops = do
     [] -> Left "no layers"
   sts <- go 0 start (zip pes ss) (zip ops (needed ops))
   case reverse sts of
-    SDense {} : _ -> if twoPixels then pairFront sts else Right sts
+    SDense {} : _ -> if perBeat > 1 then wideFront sts else Right sts
     _ -> Left "the network must end with a dense layer (the generator puts out flat beats)"
   where
     nMac = length [() | op <- ops, Just _ <- [macOuts op]]
@@ -165,30 +169,33 @@ plan o ops = do
     macOuts (QConvOp c) = Just (qcO c)
     macOuts QPool {} = Nothing
     image c h w = case oInBeat o of
-      Just n | n /= c && n /= 2 * c ->
+      Just n | n `notElem` [c, 2 * c, 4 * c] ->
         Left ("--in-beat " ++ show n ++ ": a network that starts with an image takes one pixel per beat (--in-beat "
-              ++ show c ++ ", its channels; the default) or two (--in-beat " ++ show (2 * c) ++ ")")
+              ++ show c ++ ", its channels; the default), two (--in-beat " ++ show (2 * c) ++ ") or four (" ++ show (4 * c) ++ ")")
       _ -> Right (Img c h w)
     inChannels = case ops of
       QConvOp c : _ -> Just (qcC c)
       QPool c _ _ _ : _ -> Just c
       _ -> Nothing
-    twoPixels = maybe False (\c -> oInBeat o == Just (2 * c)) inChannels
-    -- Two pixels per beat up to the first pooling ('Blocks.Pair').
-    pairFront sts = case sts of
-      conv : pool@(SPool 2 _ _ _) : rest | Just (kk, p, w) <- front conv ->
+    -- pixels per input beat of an image
+    perBeat = case (inChannels, oInBeat o) of
+      (Just c, Just n) -> n `div` c
+      _ -> 1
+    -- Several pixels per beat up to the first pooling ('Blocks.Wide').
+    wideFront sts = case sts of
+      conv : pool@(SPool 2 _ _ _) : rest | Just (p, w, wo) <- front conv ->
         if p > 0 then no "has no padding"
-        else if even kk then no "has an odd kernel"
-        else if odd w then no "is on an image of even width"
-        else Right (SPair conv : SPair pool : rest)
+        else if w `mod` perBeat /= 0 then no ("is on an image whose width is a multiple of " ++ show perBeat)
+        else if wo `mod` perBeat /= 0 then no ("has a multiple of " ++ show perBeat ++ " output columns in use (here " ++ show wo ++ ")")
+        else Right (SWide perBeat conv : SWide perBeat pool : rest)
       _ -> no "is followed by 2x2 max pooling"
       where
         front st = case st of
-          SConv kk p _ w _ _ _ _ -> Just (kk, p, w)
-          SGConv kk p _ w _ _ _ _ _ _ -> Just (kk, p, w)
+          SConv _ p _ w _ (_, wo) _ _ -> Just (p, w, wo)
+          SGConv _ p _ w _ (_, wo) _ _ _ _ -> Just (p, w, wo)
           _ -> Nothing
         no what = Left ("--in-beat " ++ maybe "" show (oInBeat o)
-                        ++ " (two pixels per beat) needs a network that starts with a convolution that " ++ what)
+                        ++ " (" ++ show perBeat ++ " pixels per beat) needs a network that starts with a convolution that " ++ what)
     -- The stream's image may be smaller than ONNX's (the rows and columns no
     -- later layer uses are not computed, see 'needed'); a dense layer always
     -- gets the whole image.
@@ -423,13 +430,13 @@ describeStage k st = case st of
       ++ (let (fh, fw) = (h + 2 * p - kk + 1, w + 2 * p - kk + 1)
            in if (ho, wo) /= (fh, fw) then " (of " ++ show (fh * fw) ++ ": the rest is not used)" else "")
   SPool kk h w c -> "maxpool " ++ show kk ++ "x" ++ show kk ++ " on " ++ show c ++ "x" ++ show h ++ "x" ++ show w
-  SPair s -> describeStage k s ++ pairText s
+  SWide p s -> describeStage k s ++ wideText p s
 
--- | What 'SPair' adds to a stage's description.
-pairText :: Stage -> String
-pairText s = case s of
-  SPool {} -> ", two pixels per beat"
-  _ -> ", twice (two pixels per beat)"
+-- | What 'SWide' adds to a stage's description.
+wideText :: Int -> Stage -> String
+wideText p s = case s of
+  SPool {} -> ", " ++ show p ++ " pixels per beat"
+  _ -> ", " ++ show p ++ " times (" ++ show p ++ " pixels per beat)"
 
 -- | Cycles per window of a grouped convolution ('Blocks.Grouped'): nf groups of
 -- t = L / s reads.
@@ -466,7 +473,7 @@ render o ops sts =
     mac (SConv _ _ _ _ _ _ l fd) = Just (l, fd)
     mac (SGConv _ _ _ _ _ _ _ l _ fd) = Just (l, fd)
     mac SPool {} = Nothing
-    mac (SPair st) = mac st
+    mac (SWide _ st) = mac st
     layers = map fst macs
     folds = map snd macs
     lat = netLatency o sts
@@ -548,7 +555,7 @@ render o ops sts =
       SGConv _ _ h w c _ _ _ _ _ : _ | c > 1 -> h * w
       SPool _ h w c : _ | c > 1 -> h * w
       _ -> 0 :: Int
-    perBeat = if any isPair (take 1 sts) then 2 else 1 :: Int
+    perBeat = maximum (1 : map pixels (take 1 sts))
     (inBeats, inWidth) = case map single sts of
       SDense _ fd : _ -> (fNi fd, fPin fd)
       SConv _ _ h w c _ _ _ : _ -> image h w c
@@ -577,10 +584,10 @@ render o ops sts =
       SGConv kk p h w c hw _ _ _ fd -> Just (kk, p, h, w, c, hw, fd)
       _ -> Nothing
     windowImports =
-      [ n | (n, used) <- [ ("collect", or [fNf fd > 1 | (_, _, _, _, _, _, fd) <- convs]), ("maxPool", or [isPool st && not (isPair st) | st <- sts])
+      [ n | (n, used) <- [ ("collect", or [fNf fd > 1 | (_, _, _, _, _, _, fd) <- convs]), ("maxPool", or [isPool st && not (isWide st) | st <- sts])
                          , ("pad", or [p > 0 | (_, p, _, _, _, _, _) <- convs])
-                         , ("slidingWindow", or [not (cropped st) | st <- sts, not (isPair st), Just _ <- [convOf st]])
-                         , ("slidingWindowCrop", or [cropped st | st <- sts, not (isPair st), Just _ <- [convOf st]]) ], used ]
+                         , ("slidingWindow", or [not (cropped st) | st <- sts, not (isWide st), Just _ <- [convOf st]])
+                         , ("slidingWindowCrop", or [cropped st | st <- sts, not (isWide st), Just _ <- [convOf st]]) ], used ]
     cropped st = case convOf st of
       Just (kk, p, h, w, _, (ho, wo), _) -> (ho, wo) /= (h + 2 * p - kk + 1, w + 2 * p - kk + 1)
       Nothing -> False
@@ -640,7 +647,7 @@ render o ops sts =
          , "import Blocks.Rom (blobRom, " ++ (if bits == 16 then "loadRom" else "loadRomB") ++ ")"
          , "import Blocks.Stream (Block, (|>))"
          ]
-      ++ [ "import Blocks.Pair (maxPoolPair, twin, windowPair)" | any isPair sts ]
+      ++ [ "import Blocks.Wide (lanes, maxPoolWide, " ++ (if perBeat > 2 then "narrow, " else "") ++ "windowWide)" | any isWide sts ]
       ++ [ "import Blocks.Window (" ++ intercalate ", " windowImports ++ ")" | not (null windowImports) ]
       ++ [ ""
          , "net :: HiddenClockResetEnable dom => Block dom (" ++ inT ++ ") (" ++ outT ++ ")"
@@ -671,7 +678,7 @@ render o ops sts =
          , "-- the input is an image of " ++ show channels ++ " channels and InPlane pixels per channel: ONNX"
          , "-- input i (channel i div InPlane, pixel i mod InPlane) is value (i mod InPlane) * "
              ++ show channels ++ " + i div InPlane"
-         , "-- of the stream, which carries " ++ (if perBeat == 2 then "two pixels" else "one pixel") ++ " (all channels) per beat. Blocks.Avalon writes"
+         , "-- of the stream, which carries " ++ (if perBeat > 1 then show perBeat ++ " pixels" else "one pixel") ++ " (all channels) per beat. Blocks.Avalon writes"
          , "-- the inputs there, so the bus keeps ONNX's order."
          , "type InPlane = " ++ show inPlane
          , ""
@@ -708,11 +715,11 @@ render o ops sts =
       where
         go _ [] = []
         go k (st : rest) = (k, st) : go (if isPool st then k else k + 1) rest
-    -- the same without the stages' SPair
+    -- the same without the stages' SWide
     numbered1 = [(k, single st) | (k, st) <- numbered]
 
     headerLines = concat
-      [ (if isPair st0 then map (++ pairText st) else id) $ case st of
+      [ (case st0 of SWide p _ -> map (++ wideText p st); _ -> id) $ case st of
           SDense l fd ->
             [ "-- " ++ layerName k ++ ": dense " ++ show (qIn l) ++ " -> " ++ show (qOut l) ++ ", " ++ actName (qAct l)
                 ++ ", pe " ++ show (fPe fd) ++ ", simd " ++ show (fS fd) ++ ", " ++ show (fPe fd * fS fd) ++ " MACs, "
@@ -727,7 +734,7 @@ render o ops sts =
                 ++ show (fS fd) ++ " of " ++ show (qIn l) ++ ", " ++ show (fPe fd * fS fd) ++ " MACs, " ++ show (groupedCycles l fd) ++ " cycles per pixel"
                 ++ (if k `elem` fixedKs then ", weights fixed (0, +-2^j)" else "") ]
           SPool kk h w c -> ["-- maxpool " ++ show kk ++ "x" ++ show kk ++ " on " ++ show c ++ "x" ++ show h ++ "x" ++ show w]
-          SPair _ -> [] -- st is never one ('single')
+          SWide _ _ -> [] -- st is never one ('single')
       | (k, st0) <- numbered, let st = single st0 ]
 
     stageLines = concat [stage (j == (0 :: Int)) k st | (j, (k, st)) <- zip [0 ..] numbered]
@@ -753,21 +760,22 @@ render o ops sts =
           ++ ["  |> collect @" ++ show (fNf fd) ++ " @" ++ show (fPe fd) | fNf fd > 1]
       SPool kk h w c ->
         ["  " ++ (if first then "" else "|> ") ++ "maxPool @" ++ show kk ++ " @" ++ show h ++ " @" ++ show w ++ " @" ++ show c]
-      -- two pixels per beat (always the first two stages): the convolution's layer twice
-      SPair (SPool _ h w c) -> ["  |> maxPoolPair @" ++ show h ++ " @" ++ show w ++ " @" ++ show c]
-      SPair s@(SConv kk _ h w c hw l fd) -> pairLines kk h w c hw (denseLines "  " k l fd ++ collectLines s)
-      SPair s@(SGConv kk _ h w c hw _ l _ fd) -> pairLines kk h w c hw (first1 (groupedLines k l fd) ++ collectLines s)
-      SPair s -> stage first k s
+      -- p pixels per beat (always the first two stages): the convolution's layer p times
+      SWide p (SPool _ h w c) -> ("  |> maxPoolWide @" ++ show (p `div` 2) ++ " @" ++ show h ++ " @" ++ show w ++ " @" ++ show c)
+        : ["  |> narrow @4 @" ++ show (p `div` 2) ++ " @" ++ show c | p > 2]
+      SWide p s@(SConv kk _ h w c hw l fd) -> wideLines p kk h w c hw (denseLines "  " k l fd ++ collectLines s)
+      SWide p s@(SGConv kk _ h w c hw _ l _ fd) -> wideLines p kk h w c hw (first1 (groupedLines k l fd) ++ collectLines s)
+      SWide _ s -> stage first k s
       where
         first1 ls = case ls of
           l : r -> ("  " ++ drop 5 l) : r
           [] -> []
         collectLines s = ["  |> collect @" ++ show (fNf fd) ++ " @" ++ show (fPe fd) | fd <- macFolds [s], fNf fd > 1]
 
-    pairLines :: Int -> Int -> Int -> Int -> (Int, Int) -> [String] -> [String]
-    pairLines kk h w c (ho, wo) layer =
-      [ "  windowPair @" ++ show kk ++ concat [" @" ++ show n | n <- [h, w, c, ho, wo]]
-      , "  |> twin" ]
+    wideLines :: Int -> Int -> Int -> Int -> Int -> (Int, Int) -> [String] -> [String]
+    wideLines p kk h w c (ho, wo) layer =
+      [ "  windowWide @" ++ show p ++ " @" ++ show kk ++ concat [" @" ++ show n | n <- [h, w, c, ho, wo]]
+      , "  |> lanes @" ++ show p ]
         ++ zipWith (++) ("      ( " : repeat "        ") (map (drop 2) layer)
         ++ ["      )"]
 

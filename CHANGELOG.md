@@ -2,11 +2,12 @@
 
 ## Unreleased
 
-- `fixfold generate --in-beat` 2 · channels: two pixels per beat for a network that starts with a
-  convolution (odd kernel, no padding, even image width) followed by 2 × 2 max pooling, with the
-  first convolution's multipliers twice. Lifts the limit of one cycle per input pixel. Same
-  outputs and hash; needs `Blocks.Pair` of the next fixfold-blocks. Tested by `make pair-test`.
-- `Gen.Clash.Stage` has a new constructor `SPair`; new `Gen.Clash.macLanes` and `isPool`.
+- `fixfold generate --in-beat` p · channels with p = 2 or 4: p pixels per beat for a network that
+  starts with a convolution without padding followed by 2 × 2 max pooling (p divides the image
+  width and the output columns in use), with the first convolution's multipliers p times. Lifts the
+  limit of one cycle per input pixel. Same outputs and hash; needs `Blocks.Wide` of the next
+  fixfold-blocks. Tested by `make wide-test`.
+- `Gen.Clash.Stage` has a new constructor `SWide`; new `Gen.Clash.macLanes` and `isPool`.
 
 ## 0.2.1.0 (2026-12-16)
 
