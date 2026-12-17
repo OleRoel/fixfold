@@ -21,6 +21,7 @@ same integers as fixfold's reference model and its C target.
 | `Blocks.Dense` | The folded dense layer (ONNX Gemm) |
 | `Blocks.Grouped` | A folded layer whose outputs read only some inputs of a beat (grouped and depthwise convolutions) |
 | `Blocks.Window` | CNN image streams: padding, sliding windows, max pooling |
+| `Blocks.Pair` | The same with two pixels per beat, for the first convolution and pooling |
 | `Blocks.Avalon` | A network behind an Avalon-MM register map, for a host processor |
 | `Blocks.Sim` | Simulation helpers for tests (not synthesisable) |
 | `Blocks.Measure` | Cycle counts of a generated network by simulation (used by `fixfold generate`) |

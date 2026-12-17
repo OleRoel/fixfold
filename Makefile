@@ -52,7 +52,7 @@ CLASH_EXTS = BinaryLiterals ConstraintKinds DataKinds DeriveAnyClass DeriveGener
              TemplateHaskell TupleSections TypeApplications TypeFamilies TypeOperators
 GHC_CLASH = cd clash && cabal exec -v0 -- ghc -O1 -Wall $(addprefix -X,$(CLASH_EXTS))
 
-.PHONY: help build test example-vhdl generate gen-vhdl golden golden-avalon colour-test group-test c-test c-avr-test c-install-test uno-camera uno-camera-test pi-webcam pi-webcam-test check-core check-model ref-check ref-check-bits bits-test inspect inspect-all clean
+.PHONY: help build test example-vhdl generate gen-vhdl golden golden-avalon colour-test group-test pair-test c-test c-avr-test c-install-test uno-camera uno-camera-test pi-webcam pi-webcam-test check-core check-model ref-check ref-check-bits bits-test inspect inspect-all clean
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | sort | awk 'BEGIN {FS = ":.*?## "}; {printf "\033[36m%-30s\033[0m %s\n", $$1, $$2}'
@@ -125,10 +125,11 @@ golden-avalon: generate $(GOLDEN) ## Bus-level golden test of the generated NNCo
 # ---- Test models with random weights (scripts/test_models.py) ----
 # c1 3x16x16 pad 1, c2 3x15x15 5x5 pad 2 with crop, c1_same = c1 with auto_pad SAME_UPPER,
 # l18 / l32 (a small colour CNN on 18x18 / 32x32), leaky3 / sigmoid / tanh (784-64-10 MLPs), sigout (a
-# sigmoid on the outputs), dw / gc / dct (depthwise and grouped convolutions, group-test). Golden files:
+# sigmoid on the outputs), dw / gc / dct (depthwise and grouped convolutions, group-test), gp (as gc,
+# on an even size, pair-test). Golden files:
 # fixfold's reference model on the script's input vectors; ref-check compares every golden
 # file with the script's independent numpy integer model.
-TM_RANDOM = c1 c2 c1_same l18 l32 leaky3 sigmoid tanh sigout dw gc dct
+TM_RANDOM = c1 c2 c1_same l18 l32 leaky3 sigmoid tanh sigout dw gc dct gp
 
 $(addprefix $(TM_DIR)/,$(addsuffix .onnx,$(TM_RANDOM))) &: scripts/test_models.py
 	$(PY) scripts/test_models.py models $(TM_DIR)
@@ -210,6 +211,30 @@ group-test: $(addprefix $(TM_DIR)/golden_,dw.txt gc.txt dct.txt) ## Grouped / de
 	  done; \
 	done
 	@echo "group-test: PASS"
+
+# ---- Two pixels per beat (--in-beat 2 * channels, Blocks.Pair; docs/design.md, "Convolutions") ----
+# Each run is model:in-beat:pe:simd. cnn and dct have one channel, gp six (a grouped first
+# convolution); the second run of cnn and gp folds the first convolution (collect inside twin).
+PAIR_RUNS = cnn:2:8,16,10:9,8,1 cnn:2:4,16,10:3,8,1 gp:12:4,8,5:27,9,1 gp:12:2,8,5:9,3,1 dct:2:8,24,16,10:9,9,3,1
+
+pair-test: $(CNN_GOLDEN) $(addprefix $(TM_DIR)/golden_,gp.txt dct.txt) ## Two pixels per beat: make golden and golden-avalon per PAIR_RUNS, and the networks it must reject
+	@$(PY) scripts/test_models.py check $(TM_DIR)/gp.onnx $(TM_DIR)/golden_gp.txt
+	@mkdir -p build/pair
+	@for r in $(PAIR_RUNS); do \
+	  set -- $$(echo $$r | tr : ' '); a="--in-beat $$2 --pe $$3 --simd $$4"; \
+	  case $$1 in cnn) o=$(CNN_ONNX); g=$(CNN_GOLDEN);; *) o=$(TM_DIR)/$$1.onnx; g=$(TM_DIR)/golden_$$1.txt;; esac; \
+	  echo "== $$1, $$a"; \
+	  for t in golden golden-avalon; do \
+	    log=build/pair/log-$$1-$$4-$$t.txt; \
+	    if $(MAKE) -s --no-print-directory $$t ONNX=$$o GOLDEN=$$g GEN_DIR=build/gen-pair GEN_ARGS="$$a" > $$log 2>&1; \
+	    then grep -E '^(no stalls|random stalls|cycle counts|plain|bus gaps|START while)' $$log | sed 's/^/  /'; \
+	    else tail -20 $$log; echo "FAIL ($$log)"; exit 1; fi; \
+	  done; \
+	done
+	@for r in c1:6 gc:12; do \
+	  if $(RUN) generate $(TM_DIR)/$${r%%:*}.onnx --in-beat $${r#*:} --out build/pair/rejected > /dev/null 2>&1; \
+	  then echo "$$r accepted, but must be rejected"; exit 1; else echo "$$r rejected"; fi; done
+	@echo "pair-test: PASS"
 
 # ---- The C target (Gen.C; docs/design.md, "C target") ----
 # Each model: fixfold c, then tests/c/check.c with the generated net.c against a golden file,

@@ -68,7 +68,8 @@ area:
 - `--pe P`: outputs (neurons, or output channels of a convolution) computed in parallel. The
   layer runs `nf = nOut / P` groups of P outputs.
 - `--simd S`: inputs per cycle for each of those outputs. The layer has `P * S` multipliers.
-- `--in-beat N`: input values per beat of the network's input stream (an image: its channels).
+- `--in-beat N`: input values per beat of the network's input stream (an image: its channels,
+  or twice that for two pixels per beat, see below).
 
 ### Dense layer (`Blocks.Dense`)
 
@@ -127,6 +128,29 @@ An image stream carries one pixel per beat (all channels), in raster order. A co
   does not depend on when the next one starts, and the network is faster.
 - A dense layer after the last image operator reads the stream's pixel-major order; the
   generator permutes its weight columns from ONNX's channel-major order.
+
+**Two pixels per beat (`Blocks.Pair`).** With one pixel per beat an inference takes at least h·w
+cycles, however many multipliers the layers have. `--in-beat` 2·c reads two neighbouring pixels
+per beat and builds the front of the network as
+
+```
+windowPair |> twin (dense |> activation |> [collect]) |> maxPoolPair
+```
+
+`windowPair` emits two windows per beat, `twin` is two copies of the first convolution (twice its
+multipliers and weight ROMs), and `maxPoolPair` takes both outputs at once and puts out single
+pixels again, at most one per cycle, so every later block stays as it is. This needs a first
+convolution with an odd kernel and no padding, an even image width, and 2 × 2 max pooling behind
+it (then a pair always falls into one pooling cell); the generator rejects other networks. The
+results and the network hash do not change, nor does the nn_core register map. Only the input limit
+goes: the later layers need folds that keep up. On SiliconBrain's pruned digit network (28 × 28,
+folds 6,18,32,11 × 9,9,S,T) the core alone on the DE25-Nano's Agilex 5:
+
+| | latency | throughput | DSP blocks | ALMs | RAM blocks | setup slack at 100 MHz |
+|---|---|---|---|---|---|---|
+| one pixel, S 3, T 2 | 861 | 796 | 81 | 9,117 | 38 | 2.8 ns |
+| two pixels, S 6, T 2 | 563 | 402 | 151 | 10,276 | 45 | 2.2 ns |
+| two pixels, S 6, T 4 | 443 | 402 | 162 | 10,255 | 50 | 2.2 ns |
 
 The line buffers grow with the row width, the registers do not: k·k·c values per window, so
 wide images cost block RAM, not logic. (Until fixfold-blocks 0.1.2 the window was a shift

@@ -54,7 +54,9 @@ usage =
     , "          generate takes them too (not with --qnet)"
     , ""
     , "generate: --out build/gen, --frac 8 (Q8.8), --in-beat 1 (input values per beat; a network that"
-    , "          starts with an image: its channels, one pixel per beat),"
+    , "          starts with an image: its channels, one pixel per beat; twice"
+    , "          that: two pixels per beat, for a first convolution with an odd kernel and no"
+    , "          padding, even image width, followed by 2x2 max pooling),"
     , "          --pe nOut of every layer (neurons computed in parallel),"
     , "          --simd 1 for every layer (inputs per cycle; must divide the layer's input beat width), --name Net,"
     , "          --top net (stream top level only) or nncore (also NNCore.hs: the network behind an"
@@ -141,7 +143,7 @@ generate path (GenArgs out o0 gold qnet blocksDir) = do
         forM_ (render o q sts) $ \(name, text) -> writeFile (out </> name) text
         -- --qnet: the quantized network as text, for SiliconBrain's host tools (Gen.Qnet)
         when qnet $
-          writeFile (out </> "network.qnet") (renderQnet (oFrac o) (maximum (1 : [fPe fd * fS fd | fd <- macFolds sts])) q)
+          writeFile (out </> "network.qnet") (renderQnet (oFrac o) (macLanes sts) q)
         case goldTxt of
           Nothing -> pure Nothing
           Just t -> case goldenCopy (optsFmt o) q sts (coreCycles o sts) t of
@@ -186,8 +188,7 @@ generate path (GenArgs out o0 gold qnet blocksDir) = do
     numberStages = go 0
       where
         go _ [] = []
-        go k (st@SPool {} : rest) = (k, st) : go k rest
-        go k (st : rest) = (k, st) : go (k + 1) rest
+        go k (st : rest) = (k, st) : go (if isPool st then k else k + 1) rest
 
 -- | The importer and quantization against a golden file: hash, every output
 -- and the argmax of every vector, with the integer model of the hardware.

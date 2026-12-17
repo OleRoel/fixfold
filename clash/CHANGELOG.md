@@ -1,5 +1,11 @@
 # Changelog of fixfold-blocks
 
+## Unreleased
+
+- `Blocks.Pair`: image streams with two pixels per beat (`windowPair`, `twin`, `maxPoolPair`) for
+  the first convolution and pooling of a CNN.
+- `Blocks.Avalon`: the input RAM's layout for images of several channels with two pixels per beat.
+
 ## 0.1.3.0 (2026-12-15)
 
 - `Blocks.Window.slidingWindow` / `slidingWindowCrop`: the rows above the current one in a line
