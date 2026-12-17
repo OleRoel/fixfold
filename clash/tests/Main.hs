@@ -29,6 +29,7 @@ import Blocks.Dense
 import Blocks.Domain (Dom100)
 import Blocks.Fixed
 import Blocks.Grouped
+import Blocks.Pair
 import Blocks.Rom (listRom, vecRom)
 import Blocks.Sim
 import Blocks.Stream
@@ -518,6 +519,52 @@ cnnChecks = imageChecks "small CNN (conv, pool, conv, pool, dense)" blk imgs ref
             |> dense @8 @1 @3 @1 @1 @2 (listRom w3W) (listRom b3W)
 
 -- ---------------------------------------------------------------------------
+-- Two pixels per beat (Blocks.Pair)
+
+-- | Two neighbouring pixels as one.
+pairs :: [[Int]] -> [[Int]]
+pairs (a : b : r) = (a ++ b) : pairs r
+pairs _ = []
+
+-- | 'windowPair' gives the windows of 'slidingWindowCrop', two per beat; in the
+-- cycle budget: one beat per cycle.
+windowPairChecks
+  :: forall k h w c ho wo.
+     ( KnownNat k, KnownNat h, KnownNat w, KnownNat c, KnownNat ho, KnownNat wo
+     , 1 <= k, 1 <= h, 2 <= w, 1 <= C.Div w 2 )
+  => Int -> [Check]
+windowPairChecks seed =
+  imageChecks (printf "window pair %d on %dx%dx%d, crop %dx%d" k h w c ho wo) (windowPair @k @h @w @c @ho @wo)
+    (map pairs imgs) ref (3 * h * w `div` 2 + 4)
+  where
+    (k, h, w, c) = (natToNum @k, natToNum @h, natToNum @w, natToNum @c) :: (Int, Int, Int, Int)
+    (ho, wo) = (natToNum @ho, natToNum @wo) :: (Int, Int)
+    imgs = images seed 3 h w c 32768
+    ref = concat [pairs [win | (n, win) <- zip [0 :: Int ..] (refWindow k h w img), n `div` (w - k + 1) < ho, n `mod` (w - k + 1) < wo] | img <- imgs]
+
+poolPairChecks
+  :: forall h w c. (KnownNat h, KnownNat w, KnownNat c, 1 <= h, 2 <= w, 1 <= C.Div w 2)
+  => Int -> [Check]
+poolPairChecks seed = imageChecks (printf "maxPool pair on %dx%dx%d" h w c) (maxPoolPair @h @w @c) (map pairs imgs) ref (3 * h * w `div` 2 + 4)
+  where
+    (h, w, c) = (natToNum @h, natToNum @w, natToNum @c) :: (Int, Int, Int)
+    imgs = images seed 3 h w c 32768
+    ref = concatMap (refPool 2 h w) imgs
+
+-- | conv 3x3 (2 -> 4 channels, two groups of 2) |> max pooling, two pixels per beat.
+convPairChecks :: [Check]
+convPairChecks = imageChecks "conv and pool, two pixels per beat" blk (map pairs imgs) ref (4 * 32 * 2 * 6 + 200)
+  where
+    (w1, b1) = weights 81 4 18 4096
+    (w1W, b1W) = romsFor @9 @2 @2 w1 b1
+    imgs = images 83 4 10 10 2 512
+    ref = concat [refPool 2 8 8 (refConv 3 10 10 w1 b1 (max 0) img) | img <- imgs]
+    blk :: C.HiddenClockResetEnable Dom100 => Block Dom100 (Vec 4 Value) (Vec 4 Value)
+    blk = windowPair @3 @10 @10 @2 @8 @8
+            |> twin (dense @8 @1 @2 @9 @2 @2 (listRom w1W) (listRom b1W) |> actS relu |> collect @2 @2)
+            |> maxPoolPair @8 @8 @4
+
+-- ---------------------------------------------------------------------------
 
 main :: IO ()
 main = do
@@ -576,6 +623,16 @@ main = do
           ++ depthwiseChecks 65
           ++ depthwiseChecks 66                -- saturating weights
           ++ basisChecks 67
+          --                  k  h  w  c  ho wo
+          ++ windowPairChecks @3 @6 @6 @2 @4 @4 84
+          ++ windowPairChecks @3 @28 @28 @1 @24 @24 85  -- the MNIST CNN's first convolution
+          ++ windowPairChecks @1 @3 @4 @3 @3 @4 86
+          ++ windowPairChecks @5 @8 @10 @1 @4 @6 87
+          ++ windowPairChecks @3 @7 @8 @2 @4 @2 88
+          ++ poolPairChecks @6 @6 @2 89
+          ++ poolPairChecks @5 @8 @3 90                 -- floor: last row dropped
+          ++ poolPairChecks @2 @2 @1 91
+          ++ convPairChecks
   mapM_ (\(name, ok) -> do
            unless ok (modifyIORef failures (+ 1))
            putStrLn ((if ok then "ok    " else "FAIL  ") ++ name)) checks

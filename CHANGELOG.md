@@ -1,5 +1,13 @@
 # Changelog of fixfold
 
+## Unreleased
+
+- `fixfold generate --in-beat` 2 · channels: two pixels per beat for a network that starts with a
+  convolution (odd kernel, no padding, even image width) followed by 2 × 2 max pooling, with the
+  first convolution's multipliers twice. Lifts the limit of one cycle per input pixel. Same
+  outputs and hash; needs `Blocks.Pair` of the next fixfold-blocks. Tested by `make pair-test`.
+- `Gen.Clash.Stage` has a new constructor `SPair`; new `Gen.Clash.macLanes` and `isPool`.
+
 ## 0.2.1.0 (2026-12-16)
 
 No change to the library API, the command line or the hashes of networks; fixfold-blocks is
