@@ -7,7 +7,8 @@ Run in this repository's Python environment (pyproject.toml: torch, onnx, onnxru
   uv run python scripts/test_models.py models OUTDIR
       random-weight models and their input vectors: c1, c2, c1_same, l18, l32 (colour input,
       Conv padding), leaky3, sigmoid, tanh (784-64-10 MLPs), sigout (a sigmoid on the outputs),
-      dw, gc, dct (grouped and depthwise convolutions), gp (as gc, on an even size);
+      dw, gc, dct (grouped and depthwise convolutions), gp (as gc, on an even size),
+      gq (as gp, of the first convolution only 8 x 8 outputs are used);
       OUTDIR/NAME.onnx and
       OUTDIR/inputs_NAME.txt
   uv run python scripts/test_models.py variants MLP.onnx GOLDEN OUTDIR
@@ -99,12 +100,19 @@ def models():
                              nn.Conv2d(4, 8, 3, padding=1, groups=4), nn.ReLU(), nn.MaxPool2d(2),
                              nn.Flatten(), nn.Linear(8 * 2 * 2, 5)), (6, 12, 12)
 
+    def gq():
+        # as gp with a second convolution without padding: 8 x 8 of the first one's 10 x 10
+        # outputs are used, so it can take four pixels per beat (--in-beat 24)
+        return nn.Sequential(nn.Conv2d(6, 4, 3, groups=2), nn.ReLU(), nn.MaxPool2d(2),
+                             nn.Conv2d(4, 8, 3, groups=4), nn.ReLU(), nn.MaxPool2d(2),
+                             nn.Flatten(), nn.Linear(8, 5)), (6, 12, 12)
+
     # in this order: every model's random weights (and hash) stay as before the later ones
     # were added (c1, c2 first, then l18, l32, then the MLPs, then sigout, then dw, gc, dct,
-    # then gp)
+    # then gp, gq)
     return {"c1": c1, "c2": c2, "l18": colour_cnn(18), "l32": colour_cnn(32),
             "leaky3": mlp(nn.LeakyReLU(0.125)), "sigmoid": mlp(nn.Sigmoid()), "tanh": mlp(nn.Tanh()),
-            "sigout": sigout, "dw": dw, "gc": gc, "dct": dct, "gp": gp}
+            "sigout": sigout, "dw": dw, "gc": gc, "dct": dct, "gp": gp, "gq": gq}
 
 def export(out):
     import torch
