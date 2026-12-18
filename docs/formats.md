@@ -152,8 +152,8 @@ offsets:
 | Offset | Name | Access | Content |
 |---|---|---|---|
 | 0x0000 | ID | RO | 0x4E4E4334 ("NNC4") |
-| 0x0004 | CTRL | WO | bit 0 START (ignored while busy) |
-| 0x0008 | STATUS | RO | bit 0 BUSY, bit 1 DONE, bit 2 BUF, bit 3 FILL |
+| 0x0004 | CTRL | WO | bit 0 START (ignored while busy), bit 1 OVERLAP (with START: accepted as soon as READY) |
+| 0x0008 | STATUS | RO | bit 0 BUSY, bit 1 DONE, bit 2 BUF, bit 3 FILL, bit 4 READY |
 | 0x000C | NET_HASH | RO | the network hash (section 2) |
 | 0x0010 | N_INPUTS | RO | number of inputs |
 | 0x0014 | N_OUTPUTS | RO | number of outputs |
@@ -174,6 +174,12 @@ offsets:
   runs the network on FILL, makes it BUF and toggles FILL. The results go to the output buffer
   BUF and stay there until the second START after it. So the host can write vector n+1 while
   vector n runs.
+- Overlapping runs (a host that only writes CTRL = 1 need not know them): with CTRL = 3 a run
+  starts while the one before still computes. STATUS.READY says that a START with OVERLAP is
+  accepted: the inputs of the last run are read (FILL is free again) and at most one run is under
+  way. At most two are, in different buffers; BUF is the one started last. An accepted START k + 2
+  means that run k is finished; its outputs stay until those of run k + 2 arrive. CYCLES is the
+  latency of the run finished last, DONE is set only while no run is under way.
 - A run: write the inputs (INPUT or INPUT_PACKED), write CTRL = 1, wait until DONE_COUNT has
   grown (or STATUS.BUSY is low), read OUTPUT and ARGMAX of buffer STATUS.BUF.
 - CYCLES counts from the cycle after START to the last output: the network's latency plus 3
