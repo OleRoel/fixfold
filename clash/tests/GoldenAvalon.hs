@@ -17,7 +17,10 @@
 -- STATUS right after START (BUSY, BUF, FILL) and at the end (DONE), ARGMAX,
 -- DONE_COUNT, every OUTPUT. Three runs: the plain sequence, random idle
 -- cycles between bus accesses, and an extra START while each vector runs
--- (must be ignored).
+-- (must be ignored). A fourth run overlaps the vectors (START with OVERLAP):
+-- vector k + 1 starts as soon as the inputs of k are read and k - 1 is
+-- finished, the results of k - 2 are read after the START of k, and a START
+-- with OVERLAP that comes too early must be ignored.
 --
 -- Not built by cabal (NNCore.hs and Net.hs are generated): `make golden-avalon`.
 module Main (main) where
@@ -41,7 +44,7 @@ import qualified Net
 type BusIn = (BitVector 12, C.Bit, C.Bit, BitVector 32)
 
 data Chk
-  = Running Int | Idle Int | Ident | Hash | Format | Cycles | Count Int | Argmax Int | Out Int Int
+  = Running Int | Ready Bool | Idle Int | Ident | Hash | Format | Cycles | Count Int | Argmax Int | Out Int Int
   | Input Integer -- ^ an input read back: saturated to Net.valueBits
 
 data Op = Wr Int Integer | Rd Int Chk | Nop
@@ -67,6 +70,15 @@ toBus Nop = (0, 0, 0, 0)
 
 signed32 :: BitVector 32 -> Integer
 signed32 bv = toInteger (unpack bv :: Signed 32)
+
+-- | Two inputs as one packed write.
+packPair :: (Integer, Integer) -> Integer
+packPair (lo, hi) = (hi `mod` 65536) * 65536 + lo `mod` 65536
+
+pairs :: [Integer] -> [(Integer, Integer)]
+pairs (a : b : r) = (a, b) : pairs r
+pairs [a] = [(a, 0)]
+pairs [] = []
 
 -- | Buffer used by vector k (the core starts with FILL = 0).
 bufOf :: Int -> Int
@@ -99,10 +111,6 @@ busOps g n gaps extraStart =
       | odd k = [Wr (0xC00 + j) (packPair p) | (j, p) <- zip [0 ..] (pairs xs)]
       | otherwise = [Wr (0x400 + i) x | (i, x) <- zip [0 ..] xs]
       where (xs, _, _) = vec k
-    packPair (lo, hi) = (hi `mod` 65536) * 65536 + lo `mod` 65536
-    pairs (a : b : r) = (a, b) : pairs r
-    pairs [a] = [(a, 0)]
-    pairs [] = []
     results k =
       [Rd 0x0 Ident, Rd 0x3 Hash, Rd 0x6 Format, Rd 0x7 Cycles, Rd (0x8 + bufOf k) (Argmax k), Rd 0xA (Count k)]
         ++ [Rd (0x800 + 0x200 * bufOf k + o) (Out k o) | o <- [0 .. gOutputs g - 1]]
@@ -114,12 +122,31 @@ busOps g n gaps extraStart =
        in busy ++ replicate (expectedCycles + 8 - length busy) Nop
     withGaps ops = concat [op : [Nop | gap] | (op, gap) <- zip ops (cycle gaps)]
 
+-- | The bus sequence with overlapping runs, one vector per @period@ cycles (or
+-- as many as the writes take).
+overlapOps :: Golden -> Int -> Int -> [Op]
+overlapOps g n period =
+  replicate 4 Nop ++ writes 1 ++ concatMap segment [1 .. n] ++ replicate (expectedCycles + 8) Nop
+    ++ results (n - 1) ++ results n ++ [Rd 0xA (Count n), Rd 0x2 (Idle n), Nop, Nop]
+  where
+    vec k = gVectors g !! (k - 1)
+    writes k
+      | k > n = []
+      | otherwise = let (xs, _, _) = vec k in [Wr (0xC00 + j) (packPair p) | (j, p) <- zip [0 ..] (pairs xs)]
+    results k
+      | k < 1 = []
+      | otherwise = Rd (0x8 + bufOf k) (Argmax k) : [Rd (0x800 + 0x200 * bufOf k + o) (Out k o) | o <- [0 .. gOutputs g - 1]]
+    segment k =
+      let busy = [Wr 0x1 3, Wr 0x1 3, Rd 0x2 (Running k), Rd 0x2 (Ready False)] ++ results (k - 2) ++ writes (k + 1)
+       in busy ++ replicate (period - 2 - length busy) Nop ++ [Rd 0x2 (Ready True), Nop]
+
 -- | Errors as (vector, message); vector 0 = not vector-specific.
 check :: Golden -> (Chk, BitVector 32) -> [(Int, String)]
 check g (c, v) = case c of
   Running k ->
     [ (k, printf "STATUS after START 0x%x: want BUSY, BUF=%d, FILL=%d" iv (bufOf k) (1 - bufOf k))
     | not (testBit v 0) || bit 2 /= bufOf k || bit 3 /= 1 - bufOf k ]
+  Ready e -> [(0, printf "STATUS 0x%x: want READY = %s" iv (show e)) | testBit v 4 /= e]
   Idle k -> [(k, printf "final STATUS 0x%x: want DONE, not BUSY" iv) | testBit v 0 || not (testBit v 1)]
   Ident -> [(0, printf "ID 0x%08x" iv) | iv /= toInteger coreId]
   Hash -> [(0, printf "HASH 0x%08x /= 0x%08x" iv (gHash g)) | iv /= gHash g]
@@ -168,10 +195,13 @@ main = do
     exitFailure
   let n = maybe (length (gVectors g)) (min (length (gVectors g))) limit
   printf "%s: %d vectors, expected CYCLES %d (latency %d + %d)\n" path n expectedCycles Net.latencyCycles avalonOverhead
+  -- START k + 1 needs the inputs of k read and k - 1 finished
+  let period = max (Net.throughputCycles + 4) ((expectedCycles + 1) `div` 2 + 4)
   oks <- sequence
     [ run g n "plain" (busOps g n [False] False)
     , run g n "bus gaps" (busOps g n (bools 5 0.3) False)
     , run g n "START while busy" (busOps g n [False] True)
+    , run g n "overlapping" (overlapOps g n period)
     ]
   when (and oks) (putStrLn "PASS")
   unless (and oks) (putStrLn "FAIL" >> exitFailure)

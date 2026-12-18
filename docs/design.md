@@ -188,6 +188,12 @@ colour image the wrapper writes each value to the stream's pixel-major position.
 when the network has taken every input beat, so unused input pixels cannot leak into the next
 run.
 
+The blocks take a new vector while they still compute the one before, so the time per vector is
+the throughput. A host gets it with overlapping runs (START with OVERLAP): the next run starts
+when the inputs of the last one are read, with at most two runs under way, one per output buffer.
+For the two-pixel network above that is a START every 403 cycles instead of every 446. It costs
+about 120 ALMs and no DSP or RAM blocks.
+
 ## C target
 
 - `fixfold_ops.h` holds the operators (`fixfold_dense`, `fixfold_conv2d`, `fixfold_maxpool`,
@@ -252,7 +258,7 @@ not share fixfold's code:
 | Importer | the MLP rebuilt as other ONNX graphs (MatMul + Add, Flatten, Reshape, Constant, alpha/beta, Softmax) must import to the same hash; unsupported graphs must be refused | `make check-model` |
 | Golden files | an independent numpy integer model (`scripts/test_models.py`) gives the same outputs bit for bit; onnxruntime in float gives the same argmax up to near ties | `make ref-check` |
 | Hardware | the generated design, simulated cycle by cycle, with and without stalls, against the golden file; cycle counts as generated | `make golden` |
-| Hardware over the bus | the Avalon wrapper with a host's bus sequence (packed and single writes, bus gaps, START while busy) | `make golden-avalon` |
+| Hardware over the bus | the Avalon wrapper with a host's bus sequence (packed and single writes, bus gaps, START while busy, overlapping runs) | `make golden-avalon` |
 | C | the generated C, natively, from C++, and for aarch64 under QEMU; also with Debian's own gcc in fresh arm64 containers | `make c-test`, `make c-install-test` |
 | C on AVR | the generated C on an ATmega2560 at 16 MHz in simavr (avr-gcc, `-Os`), against the golden files; streamed on an ATmega328P (Arduino Uno); cycles per inference, flash, RAM and stack (painted) | `make c-avr-test` |
 | Uno camera example | `examples/uno_camera`: its image preparation on synthetic camera frames of the MNIST images (the network's result as on the original image); the sketch built with Debian's Arduino core as the IDE builds it, run in simavr with a simulated OV7670 + FIFO, its output equal to the PC's | `make uno-camera-test` |

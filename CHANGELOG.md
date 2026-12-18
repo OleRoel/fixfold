@@ -1,5 +1,11 @@
 # Changelog of fixfold
 
+## Unreleased
+
+- The generated nn_core can overlap runs (`Blocks.Avalon` of the next fixfold-blocks;
+  docs/formats.md, section 5): a host that writes CTRL = 3 gets the network's throughput instead of
+  its latency per vector. `make golden-avalon` tests it.
+
 ## 0.3.0.0 (2026-12-18)
 
 Breaking change of the library (hence 0.3): `Gen.Clash.Stage` has a new constructor `SWide`; code

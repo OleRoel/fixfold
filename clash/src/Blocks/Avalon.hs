@@ -16,8 +16,9 @@
 -- no waitrequest. Byte offsets:
 --
 -- >  0x0000 ID         RO  0x4E4E4334 ("NNC4")
--- >  0x0004 CTRL       WO  bit0 START (ignored while busy)
--- >  0x0008 STATUS     RO  bit0 BUSY, bit1 DONE, bit2 BUF, bit3 FILL
+-- >  0x0004 CTRL       WO  bit0 START (ignored while busy), bit1 OVERLAP (with START: accepted
+-- >                         as soon as READY, also while the run before computes)
+-- >  0x0008 STATUS     RO  bit0 BUSY, bit1 DONE, bit2 BUF, bit3 FILL, bit4 READY
 -- >  0x000C NET_HASH   RO
 -- >  0x0010 N_INPUTS   RO
 -- >  0x0014 N_OUTPUTS  RO
@@ -35,6 +36,15 @@
 -- Double buffering: input writes go to the FILL buffer at any time. START
 -- (idle only) runs on FILL, makes it BUF and toggles FILL; the results go to
 -- output buffer BUF and stay there until the second START after it.
+--
+-- Overlapping runs: the network takes a vector while it still computes the one
+-- before, so a host that writes START and OVERLAP (3) need not wait for BUSY =
+-- 0: READY says that the inputs of the last run are read (its buffer is free)
+-- and at most one run is under way. Then BUF is the buffer of the run started
+-- last, the run before it (if BUSY) uses the other one, and DONE_COUNT tells
+-- which are finished. At most two runs are under way, so START k + 2 means that
+-- run k is finished; its results stay until those of run k + 2 arrive, which is
+-- not before the network has read (nearly) all inputs of k + 2.
 --
 -- Inside: the input buffers are 2 * pin banks of block RAM (stream value j in
 -- bank j mod 2pin, row j div 2pin), so one beat of the network (pin values) is
@@ -105,8 +115,9 @@ data RdSel pin = FromIn (Index (2 * pin)) | FromReg
 
 data St ni pin nf pe bi = St
   { sFill   :: Bool                        -- ^ input buffer the bus writes
-  , sBuf    :: Bool                        -- ^ buffer of the current / last run
-  , sBusy   :: Bool
+  , sBuf    :: Bool                        -- ^ buffer of the run started last
+  , sRuns   :: Unsigned 2                  -- ^ runs under way (0 .. 2)
+  , sRx     :: Bool                        -- ^ buffer of the run whose output beats arrive (next)
   , sDone   :: Bool
   , sFetch  :: Index (ni + 1)              -- ^ next input beat to read (ni: all read)
   , sFlight :: Maybe Bool                  -- ^ read issued last cycle: its half of the banks
@@ -114,15 +125,16 @@ data St ni pin nf pe bi = St
   , sQ1     :: Maybe (Vec pin (Signed bi))
   , sOutIx  :: Index nf                    -- ^ next output beat
   , sOut    :: Vec 2 (Vec nf (Vec pe Value)) -- ^ output buffers
-  , sBeatMax :: Maybe (Value, Unsigned 16, Bool)
-    -- ^ maximum of the beat that arrived last cycle, its output index, last beat?
+  , sBeatMax :: Maybe (Value, Unsigned 16, Bool, Bool)
+    -- ^ maximum of the beat that arrived last cycle, its output index, last beat?, buffer
   , sMaxV   :: Value                       -- ^ running argmax of this run
   , sMaxI   :: Unsigned 16
   , sArg    :: Vec 2 (Unsigned 16)         -- ^ ARGMAX per output buffer
-  , sCycles :: Unsigned 32                 -- ^ running cycle counter
+  , sNow    :: Unsigned 32                 -- ^ free-running cycle counter
+  , sStart  :: Vec 2 (Unsigned 32)         -- ^ sNow at the START of the run of each buffer
   , sLastCy :: Unsigned 32                 -- ^ CYCLES
   , sCount  :: Unsigned 32                 -- ^ DONE_COUNT
-  , sOutEnd :: Bool                        -- ^ the last output beat has arrived (run ends when all input is taken)
+  , sOutEnd :: Bool                        -- ^ the oldest run's last output beat has arrived (it ends when all its input is taken)
   , sRdSel  :: RdSel pin                   -- ^ source of the read data (readLatency 1)
   , sRdReg  :: BitVector 32
   }
@@ -155,8 +167,8 @@ nnCoreAvalon hdr net addr _rd wr wdata = readdata
     nBanks = natToNum @(2 * pin) :: Unsigned 16
 
     s0 :: St ni pin nf pe bi
-    s0 = St False False False False maxBound Nothing Nothing Nothing 0 (repeat (repeat (repeat 0)))
-            Nothing minBound 0 (repeat 0) 0 0 0 False FromReg 0
+    s0 = St False False 0 False False maxBound Nothing Nothing Nothing 0 (repeat (repeat (repeat 0)))
+            Nothing minBound 0 (repeat 0) 0 (repeat 0) 0 0 False FromReg 0
 
     -- the first of two (value, index) pairs with the larger value (ties: the first)
     firstMax :: (Value, Unsigned 16) -> (Value, Unsigned 16) -> (Value, Unsigned 16)
@@ -180,7 +192,10 @@ nnCoreAvalon hdr net addr _rd wr wdata = readdata
         hiValid = loI + 1 < nIn
         loHalf = narrow (unpack (slice d15 d0 wd) :: Value)
         hiHalf = narrow (unpack (slice d31 d16 wd) :: Value)
-        start = w && region == 0 && idx == 1 && testBit wd 0 && not (sBusy s)
+        busy = sRuns s /= 0
+        -- the inputs of the last run are read (the rest is in the queue)
+        ready = not busy || (sRuns s == 1 && sFetch s == maxBound)
+        start = w && region == 0 && idx == 1 && testBit wd 0 && (not busy || (testBit wd 1 && ready))
 
         -- ---- Input bank writes (FILL buffer, any time) ---------------------
         -- input i: bank and row of its stream value (see the module comment)
@@ -211,35 +226,40 @@ nnCoreAvalon hdr net addr _rd wr wdata = readdata
           Just v -> if isJust q0a then (q0a, Just v) else (Just v, Nothing)
         occ = (if isJust q0' then 1 else 0) + (if isJust q1' then 1 else 0) :: Unsigned 2
         fetchIx = fromIntegral (sFetch s) :: Unsigned 16
-        issue = sBusy s && sFetch s /= maxBound && occ <= 1
+        issue = busy && sFetch s /= maxBound && occ <= 1
         rdA
-          | sBusy s = rowAddr (sBuf s) (fetchIx `shiftR` 1)
+          | busy = rowAddr (sBuf s) (fetchIx `shiftR` 1)
           | otherwise = rowAddr (sFill s) (if inInput then rowOf idx else 0)
 
         -- ---- Collect: output beats -> output buffer, argmax stage 1 -------
-        (beatMax', outIx', out') = case nOutBeat of
-          Just beat | sBusy s ->
+        (beatMax', outIx', rx', out') = case nOutBeat of
+          Just beat | busy ->
             let base = fromIntegral (sOutIx s) * natToNum @pe :: Unsigned 16
                 (bv, bk) = leToPlus @1 @pe (fold firstMax (zip beat (iterateI (+ 1) 0)))
                 lastB = sOutIx s == maxBound
-                bufIx = if sBuf s then 1 else 0 :: Index 2
-             in ( Just (bv, base + bk, lastB)
+                bufIx = if sRx s then 1 else 0 :: Index 2
+             in ( Just (bv, base + bk, lastB, sRx s)
                 , if lastB then 0 else sOutIx s + 1
+                , sRx s /= lastB
                 , replace bufIx (replace (sOutIx s) beat (sOut s !! bufIx)) (sOut s) )
-          _ -> (Nothing, sOutIx s, sOut s)
+          _ -> (Nothing, sOutIx s, sRx s, sOut s)
 
         -- ---- Argmax stage 2: the beat's maximum against the running one ----
-        (maxV', maxI', lastBeat) = case sBeatMax s of
-          Just (bv, bi, lastB) | bv > sMaxV s -> (bv, bi, lastB)
-                               | otherwise -> (sMaxV s, sMaxI s, lastB)
-          Nothing -> (sMaxV s, sMaxI s, False)
+        (maxV', maxI', lastBeat, argBuf) = case sBeatMax s of
+          Just (bv, bi, lastB, b) | bv > sMaxV s -> (bv, bi, lastB, b)
+                                  | otherwise -> (sMaxV s, sMaxI s, lastB, b)
+          Nothing -> (sMaxV s, sMaxI s, False, False)
 
-        -- ---- End of a run: last output beat, and every input beat taken -----
+        -- ---- End of the oldest run: last output beat, and every input beat taken --
+        -- (if a newer run is under way, the oldest one's inputs are read; what is
+        -- left of them in the queue does not change its outputs)
         allIn = sFetch s == maxBound && isNothing (sFlight s) && isNothing q0a && isNothing q1a
-        finish = sBusy s && (lastBeat || sOutEnd s) && allIn
+        taken = sRuns s == 2 || allIn
+        finish = busy && (lastBeat || sOutEnd s) && taken
+        oldest = if (sRuns s == 2) /= sBuf s then 1 else 0 :: Index 2
 
         -- ---- Registers and read data ---------------------------------------
-        status = zeroExtend (pack (sFill s, sBuf s, sDone s, sBusy s)) :: BitVector 32
+        status = zeroExtend (pack (ready, sFill s, sBuf s, sDone s && not busy, busy)) :: BitVector 32
         regRead = case (region, idx) of
           (0, 0) -> coreId
           (0, 2) -> status
@@ -259,7 +279,7 @@ nnCoreAvalon hdr net addr _rd wr wdata = readdata
                  in pack (resize ((ob !! g) !! k) :: Signed 32)
           _ -> 0
         rdSel'
-          | not (sBusy s) && inInput = FromIn (bankOf idx)
+          | not busy && inInput = FromIn (bankOf idx)
           | otherwise = FromReg
         rdData = case sRdSel s of
           FromIn j -> pack (resize (ram !! j) :: Signed 32)
@@ -268,19 +288,20 @@ nnCoreAvalon hdr net addr _rd wr wdata = readdata
         base' = s { sQ0 = q0', sQ1 = q1'
                   , sFlight = if issue then Just (testBit fetchIx 0) else Nothing
                   , sFetch = if issue then sFetch s + 1 else sFetch s
-                  , sOut = out', sOutIx = outIx', sBeatMax = beatMax', sMaxV = maxV', sMaxI = maxI'
-                  , sCycles = if sBusy s then sCycles s + 1 else sCycles s
+                  , sOut = out', sOutIx = outIx', sRx = rx', sBeatMax = beatMax'
+                  , sMaxV = if lastBeat then minBound else maxV', sMaxI = if lastBeat then 0 else maxI'
+                  , sArg = if lastBeat then replace (if argBuf then 1 else 0 :: Index 2) maxI' (sArg s) else sArg s
+                  , sOutEnd = if finish then sOutEnd s && lastBeat else sOutEnd s || lastBeat
+                  , sNow = sNow s + 1
+                  , sRuns = sRuns s + (if start then 1 else 0) - (if finish then 1 else 0)
+                  , sDone = not start && (finish || sDone s)
+                  , sLastCy = if finish then sNow s - sStart s !! oldest else sLastCy s
+                  , sCount = if finish then sCount s + 1 else sCount s
                   , sRdSel = rdSel', sRdReg = regRead }
 
         s'
-          | start =
-              base' { sBusy = True, sDone = False, sBuf = sFill s, sFill = not (sFill s)
-                    , sFetch = 0, sFlight = Nothing, sQ0 = Nothing, sQ1 = Nothing
-                    , sOutIx = 0, sBeatMax = Nothing, sMaxV = minBound, sMaxI = 0, sCycles = 0, sOutEnd = False }
-          | finish =
-              base' { sBusy = False, sDone = True, sLastCy = sCycles s + 1, sCount = sCount s + 1, sOutEnd = False
-                    , sArg = replace (if sBuf s then 1 else 0 :: Index 2) maxI' (sArg s) }
-          | lastBeat = base' { sOutEnd = True }
+          | start = base' { sBuf = sFill s, sFill = not (sFill s), sFetch = 0
+                          , sStart = replace (if sFill s then 1 else 0 :: Index 2) (sNow s) (sStart s) }
           | otherwise = base'
 
     -- an input written over the bus, saturated to bi bits (16: unchanged)

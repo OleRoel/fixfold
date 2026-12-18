@@ -1,5 +1,11 @@
 # Changelog of fixfold-blocks
 
+## Unreleased
+
+- `Blocks.Avalon`: overlapping runs. START with the new bit OVERLAP (CTRL bit 1) is accepted as soon
+  as the inputs of the run before are read (new STATUS bit 4, READY); two runs can be under way.
+  Hosts that write CTRL = 1 see no difference, except that ARGMAX may change just before DONE.
+
 ## 0.1.4.0 (2026-12-18)
 
 - `Blocks.Wide`: image streams with several pixels per beat (`windowWide`, `lanes`, `maxPoolWide`,
