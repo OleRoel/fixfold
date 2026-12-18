@@ -1,13 +1,19 @@
 # Changelog of fixfold
 
-## Unreleased
+## 0.3.0.0 (2026-12-18)
+
+Breaking change of the library (hence 0.3): `Gen.Clash.Stage` has a new constructor `SWide`; code
+that matches on all constructors needs the new case. The command line only gains values of
+`--in-beat`; the hashes and the generated code of networks without them are unchanged.
 
 - `fixfold generate --in-beat` p · channels with p = 2 or 4: p pixels per beat for a network that
   starts with a convolution without padding followed by 2 × 2 max pooling (p divides the image
   width and the output columns in use), with the first convolution's multipliers p times. Lifts the
-  limit of one cycle per input pixel. Same outputs and hash; needs `Blocks.Wide` of the next
-  fixfold-blocks. Tested by `make wide-test`.
-- `Gen.Clash.Stage` has a new constructor `SWide`; new `Gen.Clash.macLanes` and `isPool`.
+  limit of one cycle per input pixel. Same outputs and hash; needs `Blocks.Wide` of
+  fixfold-blocks 0.1.4. Tested by `make wide-test`.
+- `generate` outside a checkout measures with fixfold-blocks >= 0.1.4 (the version with
+  `Blocks.Wide`).
+- The library exports `Gen.Clash.macLanes` and `isPool`.
 
 ## 0.2.1.0 (2026-12-16)
 
