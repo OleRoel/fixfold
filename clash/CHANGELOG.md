@@ -1,6 +1,6 @@
 # Changelog of fixfold-blocks
 
-## Unreleased
+## 0.1.4.0 (2026-12-18)
 
 - `Blocks.Wide`: image streams with several pixels per beat (`windowWide`, `lanes`, `maxPoolWide`,
   `narrow`) for the first convolution and pooling of a CNN.
