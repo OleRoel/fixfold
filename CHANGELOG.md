@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- The generated nn_core can overlap runs (`Blocks.Avalon` of the next fixfold-blocks;
+- The generated nn_core can overlap runs (`Blocks.Avalon` of fixfold-blocks 0.1.5;
   docs/formats.md, section 5): a host that writes CTRL = 3 gets the network's throughput instead of
   its latency per vector. `make golden-avalon` tests it.
 

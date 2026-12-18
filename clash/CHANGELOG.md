@@ -1,6 +1,6 @@
 # Changelog of fixfold-blocks
 
-## Unreleased
+## 0.1.5.0 (2026-12-18)
 
 - `Blocks.Avalon`: overlapping runs. START with the new bit OVERLAP (CTRL bit 1) is accepted as soon
   as the inputs of the run before are read (new STATUS bit 4, READY); two runs can be under way.
