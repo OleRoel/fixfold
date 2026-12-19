@@ -355,8 +355,7 @@ layer to 8 bits as well would give 85.5 % (MLP) and 79.3 % (CNN): the logits tie
 - Conv: square kernel, stride 1, same padding on all sides, no dilation (groups: any G that
   divides C and O). MaxPool: kernel = stride, no padding.
 - One Q format for the whole network; post-training quantization only. Values narrower than
-  16 bits (`--bits`) everywhere; network.qnet (`--qnet`, SiliconBrain's host tools) holds 16-bit
-  networks only.
+  16 bits (`--bits`) everywhere.
 - The C target's streaming mode needs convolutions or pooling first and dense layers at the end;
   a dense network (an MLP) has no rows to stream, and its weights are the larger part anyway.
 - The Avalon wrapper takes at most 1024 inputs (a wider register map would be an interface

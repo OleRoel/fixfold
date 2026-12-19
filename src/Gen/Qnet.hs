@@ -27,10 +27,11 @@
 -- x (W+2P-K+1), zeros outside the image). A network with a grouped
 -- convolution (ONNX group > 1, e.g. depthwise) is version 5: every conv line
 -- has P and an eighth field, the groups G (output o sees input channels
--- (o div (O/G)) * (C/G) .. + C/G - 1; weights O x C/G x K x K). A network of B < 16 bits (--bits) is version 6: conv lines as
--- in version 5 and a header line @bits B@: every layer but the last saturates
--- to B bits (the last one to 16), as do the inputs. Inputs are in
--- ONNX's order (an image channel-major) in every version.
+-- (o div (O/G)) * (C/G) .. + C/G - 1; weights O x C/G x K x K). A
+-- network of B < 16 bits (--bits) is version 6: conv lines as in version 5 and
+-- a header line @bits B@. Inputs and every layer but the last saturate to B
+-- bits, the last layer to 16. Inputs are in ONNX's order (an image
+-- channel-major) in every version.
 module Gen.Qnet (renderQnet) where
 
 import Numeric (showHex)
