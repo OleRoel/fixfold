@@ -51,7 +51,7 @@ usage =
     , ""
     , "check, golden, c, generate: --frac 8, --bits 16: values of B bits with F fractional bits, Q(B-F).F; the"
     , "          last layer with multipliers saturates to 16 bits (docs/formats.md, section 1)."
-    , "          generate takes them too (not with --qnet)"
+    , "          generate takes them too"
     , ""
     , "generate: --out build/gen, --frac 8 (Q8.8), --in-beat 1 (input values per beat; a network that"
     , "          starts with an image: its channels, one pixel per beat; two or four times"
@@ -129,7 +129,6 @@ generate path (GenArgs out o0 gold qnet blocksDir) = do
   let result = do
         (ops, notes) <- toNet (mGraph m)
         maybe (Right ()) Left (fmtProblem (optsFmt o0))
-        when (qnet && oBits o0 /= 16) $ Left "--qnet: network.qnet holds 16-bit networks only (SiliconBrain's host tools)"
         let q = quantizeNet (optsFmt o0) ops
         sts <- plan o0 q
         when (goldTxt /= Nothing && oTop o0 /= TopNNCore) $ Left "--golden needs --top nncore"
@@ -143,7 +142,7 @@ generate path (GenArgs out o0 gold qnet blocksDir) = do
         forM_ (render o q sts) $ \(name, text) -> writeFile (out </> name) text
         -- --qnet: the quantized network as text, for SiliconBrain's host tools (Gen.Qnet)
         when qnet $
-          writeFile (out </> "network.qnet") (renderQnet (oFrac o) (macLanes sts) q)
+          writeFile (out </> "network.qnet") (renderQnet (optsFmt o) (macLanes sts) q)
         case goldTxt of
           Nothing -> pure Nothing
           Just t -> case goldenCopy (optsFmt o) q sts (coreCycles o sts) t of

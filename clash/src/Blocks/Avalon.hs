@@ -27,11 +27,15 @@
 -- >  0x0020 ARGMAX0    RO  first maximal output of buffer 0
 -- >  0x0024 ARGMAX1    RO  same for buffer 1
 -- >  0x0028 DONE_COUNT RO  completed inferences (wraps)
+-- >  0x002C FEATURES   RO  bit0 INPUT_PACKED4 is there (0 in cores without this register)
 -- >  0x1000 + 4*i      RW  INPUT[i] of the FILL buffer (sign-extended; reads only while idle)
 -- >                         (inputs of bi < 16 bits: bits 15..0 saturated to bi bits)
 -- >  0x2000 + 4*o      RO  OUTPUT[o] of buffer 0
 -- >  0x2800 + 4*o      RO  OUTPUT[o] of buffer 1
 -- >  0x3000 + 4*k      WO  INPUT[2k] = bits 15..0, INPUT[2k+1] = bits 31..16
+-- >  0x3800 + 4*k      WO  INPUT_PACKED4: INPUT[4k + j] = bits 8j+7..8j, signed, j = 0..3
+-- >                         (only with FEATURES bit0: inputs of bi <= 8 bits, and at least
+-- >                         two values, for an image of several channels two pixels, per beat)
 --
 -- Double buffering: input writes go to the FILL buffer at any time. START
 -- (idle only) runs on FILL, makes it BUF and toggles FILL; the results go to
@@ -54,7 +58,10 @@
 -- i div plane of pixel i mod plane (ONNX's channel-major order), stream value
 -- (i mod plane) * pin + i div plane (one pixel of pin channels per beat), so
 -- bank (pixel mod 2) * pin + channel, row pixel div 2. Two consecutive inputs
--- still land in two different banks. With p pixels per beat ('Blocks.Wide';
+-- still land in two different banks (and the four of an INPUT_PACKED4 word in
+-- four, if the banks of a channel hold four consecutive pixels or, without
+-- planes, there are four banks; the two sides of a plane's end never collide:
+-- plane is a multiple of four then, checked by 'packed4'). With p pixels per beat ('Blocks.Wide';
 -- pin = p * channels, p = plane / ni) the same with 2p pixels per row: bank
 -- (pixel mod 2p) * channels + channel, row pixel div 2p.
 -- After START the beats are read in order and sent to the network through a
@@ -166,6 +173,13 @@ nnCoreAvalon hdr net addr _rd wr wdata = readdata
     nOut = natToNum @(nf * pe) :: Unsigned 16
     nBanks = natToNum @(2 * pin) :: Unsigned 16
 
+    plane = natToNum @plane :: Unsigned 16
+    -- pixels per input beat (1, 2 or 4; used only if plane > 0)
+    perBeat = max 1 (plane `div` natToNum @ni) :: Unsigned 16
+    -- INPUT_PACKED4: inputs of at most 8 bits, four consecutive ones in four banks
+    packed4 = natToNum @bi <= (8 :: Unsigned 16)
+      && (if plane == 0 then nBanks >= 4 else perBeat >= 2 && plane `mod` 4 == 0) :: Bool
+
     s0 :: St ni pin nf pe bi
     s0 = St False False 0 False False maxBound Nothing Nothing Nothing 0 (repeat (repeat (repeat 0)))
             Nothing minBound 0 (repeat 0) 0 (repeat 0) 0 0 False FromReg 0
@@ -188,7 +202,11 @@ nnCoreAvalon hdr net addr _rd wr wdata = readdata
         outIx = idx .&. 511
         inOutput = region == 2 && outIx < nOut
         loI = shiftL idx 1
-        inPacked = region == 3 && loI < nIn
+        inPacked = region == 3 && not (testBit idx 9) && loI < nIn
+        -- four inputs of 8 bits per word
+        lo4 = shiftL (idx .&. 511) 2
+        inPacked4 = packed4 && region == 3 && testBit idx 9 && lo4 < nIn
+        bytes = map (narrow . resize) (reverse (unpack wd :: Vec 4 (Signed 8)))
         hiValid = loI + 1 < nIn
         loHalf = narrow (unpack (slice d15 d0 wd) :: Value)
         hiHalf = narrow (unpack (slice d31 d16 wd) :: Value)
@@ -199,15 +217,12 @@ nnCoreAvalon hdr net addr _rd wr wdata = readdata
 
         -- ---- Input bank writes (FILL buffer, any time) ---------------------
         -- input i: bank and row of its stream value (see the module comment)
-        plane = natToNum @plane :: Unsigned 16
         bankOf i
           | plane == 0 = fromIntegral (i `mod` nBanks) :: Index (2 * pin)
           | otherwise = fromIntegral (((i `mod` plane) `mod` (2 * perBeat)) * (natToNum @pin `div` perBeat) + i `div` plane)
         rowOf i
           | plane == 0 = i `div` nBanks
           | otherwise = (i `mod` plane) `div` (2 * perBeat)
-        -- pixels per input beat (1, 2 or 4; used only if plane > 0)
-        perBeat = max 1 (plane `div` natToNum @ni) :: Unsigned 16
         wr1 i v = Just (rowAddr (sFill s) (rowOf i), v)
         -- a single write, or a packed one (two consecutive inputs: two different banks)
         wrs = map bankWrite indicesI
@@ -215,7 +230,9 @@ nnCoreAvalon hdr net addr _rd wr wdata = readdata
           | w && inInput && bankOf idx == j = wr1 idx loHalf
           | w && inPacked && bankOf loI == j = wr1 loI loHalf
           | w && inPacked && hiValid && bankOf (loI + 1) == j = wr1 (loI + 1) hiHalf
+          | w && inPacked4 = foldr (pick4 j) Nothing (zip (iterateI (+ 1) lo4) bytes)
           | otherwise = Nothing
+        pick4 j (i, v) rest = if i < nIn && bankOf i == j then wr1 i v else rest
 
         -- ---- Feed: input RAM -> queue -> network ---------------------------
         pop = isJust (sQ0 s) && nRdy
@@ -271,6 +288,7 @@ nnCoreAvalon hdr net addr _rd wr wdata = readdata
           (0, 8) -> zeroExtend (pack (sArg s !! (0 :: Int)))
           (0, 9) -> zeroExtend (pack (sArg s !! (1 :: Int)))
           (0, 10) -> pack (sCount s)
+          (0, 11) -> if packed4 then 1 else 0
           _ | inOutput ->
                 let o = outIx
                     g = o `div` natToNum @pe

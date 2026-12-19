@@ -12,7 +12,8 @@
 --
 -- As the host's fast path: while vector k computes, the results of k-1 are
 -- read and vector k+1 is written into the other input buffer; odd vectors use
--- the packed input window, even ones one write per input. Checked: ID, HASH,
+-- the packed input window, even ones one write per input (every third one INPUT_PACKED4, if the
+-- core has it; the overlapping run uses only that then). Checked: ID, HASH,
 -- CYCLES (= NNCore.expectedCycles, the same for every vector),
 -- STATUS right after START (BUSY, BUF, FILL) and at the end (DONE), ARGMAX,
 -- DONE_COUNT, every OUTPUT. Three runs: the plain sequence, random idle
@@ -45,6 +46,7 @@ type BusIn = (BitVector 12, C.Bit, C.Bit, BitVector 32)
 
 data Chk
   = Running Int | Ready Bool | Idle Int | Ident | Hash | Format | Cycles | Count Int | Argmax Int | Out Int Int
+  | Features
   | Input Integer -- ^ an input read back: saturated to Net.valueBits
 
 data Op = Wr Int Integer | Rd Int Chk | Nop
@@ -80,6 +82,21 @@ pairs (a : b : r) = (a, b) : pairs r
 pairs [a] = [(a, 0)]
 pairs [] = []
 
+-- | INPUT_PACKED4: does the core have it (as 'Blocks.Avalon' decides), and the writes
+-- of a vector that fits into 8 bits.
+packed4 :: Golden -> Bool
+packed4 g = Net.valueBits <= 8 && (if plane == 0 then 2 * pin >= 4 else plane `div` beats >= 2 && plane `mod` 4 == 0)
+  where
+    plane = C.natToNum @Net.InPlane :: Int
+    beats = C.natToNum @Net.InBeats :: Int
+    pin = (let (xs, _, _) = head (gVectors g) in length xs) `div` beats
+
+writes4 :: [Integer] -> [Op]
+writes4 xs = [Wr (0xE00 + k) (sum [(x `mod` 256) * 256 ^ j | (j, x) <- zip [0 :: Int ..] q]) | (k, q) <- zip [0 ..] (quads xs)]
+  where
+    quads [] = []
+    quads l = take 4 l : quads (drop 4 l)
+
 -- | Buffer used by vector k (the core starts with FILL = 0).
 bufOf :: Int -> Int
 bufOf k = (k - 1) `mod` 2
@@ -108,11 +125,12 @@ busOps g n gaps extraStart =
     probes = [32767, -32768, 300, -300]
     writes k
       | k > n = []
+      | packed4 g && k `mod` 3 == 0 = writes4 xs
       | odd k = [Wr (0xC00 + j) (packPair p) | (j, p) <- zip [0 ..] (pairs xs)]
       | otherwise = [Wr (0x400 + i) x | (i, x) <- zip [0 ..] xs]
       where (xs, _, _) = vec k
     results k =
-      [Rd 0x0 Ident, Rd 0x3 Hash, Rd 0x6 Format, Rd 0x7 Cycles, Rd (0x8 + bufOf k) (Argmax k), Rd 0xA (Count k)]
+      [Rd 0x0 Ident, Rd 0x3 Hash, Rd 0x6 Format, Rd 0xB Features, Rd 0x7 Cycles, Rd (0x8 + bufOf k) (Argmax k), Rd 0xA (Count k)]
         ++ [Rd (0x800 + 0x200 * bufOf k + o) (Out k o) | o <- [0 .. gOutputs g - 1]]
     startOf k = [Wr 0x1 1, Nop, Rd 0x2 (Running k)] ++ [Wr 0x1 1 | extraStart]
     -- Segment k: START k, then (while k computes) read the results of k-1 and
@@ -132,6 +150,7 @@ overlapOps g n period =
     vec k = gVectors g !! (k - 1)
     writes k
       | k > n = []
+      | packed4 g = let (xs, _, _) = vec k in writes4 xs
       | otherwise = let (xs, _, _) = vec k in [Wr (0xC00 + j) (packPair p) | (j, p) <- zip [0 ..] (pairs xs)]
     results k
       | k < 1 = []
@@ -151,6 +170,7 @@ check g (c, v) = case c of
   Ident -> [(0, printf "ID 0x%08x" iv) | iv /= toInteger coreId]
   Hash -> [(0, printf "HASH 0x%08x /= 0x%08x" iv (gHash g)) | iv /= gHash g]
   Format -> [(0, printf "FORMAT 0x%08x /= 0x%08x" iv format) | iv /= format]
+  Features -> [(0, printf "FEATURES 0x%08x" iv) | iv /= (if packed4 g then 1 else 0)]
   Cycles -> [(0, printf "CYCLES %d /= %d" iv expectedCycles) | iv /= toInteger expectedCycles]
   Input e -> [(0, printf "INPUT read back %d /= %d" (signed32 v) e) | signed32 v /= e]
   Count k -> [(k, printf "DONE_COUNT %d /= %d" iv k) | iv /= toInteger k]

@@ -1,5 +1,11 @@
 # Changelog of fixfold-blocks
 
+## Unreleased
+
+- `Blocks.Avalon`: INPUT_PACKED4 (0x3800), four inputs of 8 bits per bus word, for networks with
+  inputs of at most 8 bits and at least two values per beat; the new register FEATURES (0x002C) tells
+  hosts whether a core has it. Everything else is unchanged.
+
 ## 0.1.5.0 (2026-12-18)
 
 - `Blocks.Avalon`: overlapping runs. START with the new bit OVERLAP (CTRL bit 1) is accepted as soon

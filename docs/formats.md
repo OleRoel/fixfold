@@ -162,14 +162,20 @@ offsets:
 | 0x0020 | ARGMAX0 | RO | argmax of output buffer 0 |
 | 0x0024 | ARGMAX1 | RO | argmax of output buffer 1 |
 | 0x0028 | DONE_COUNT | RO | completed inferences (wraps) |
+| 0x002C | FEATURES | RO | bit 0: INPUT_PACKED4 is there (0 in cores before fixfold-blocks 0.1.6) |
 | 0x1000 + 4i | INPUT[i] | RW | input i of the FILL buffer, sign-extended (reads while idle only) |
 | 0x2000 + 4o | OUTPUT0[o] | RO | output o of buffer 0, sign-extended |
 | 0x2800 + 4o | OUTPUT1[o] | RO | output o of buffer 1, sign-extended |
 | 0x3000 + 4k | INPUT_PACKED[k] | WO | INPUT[2k] = bits 15..0, INPUT[2k+1] = bits 31..16 |
+| 0x3800 + 4k | INPUT_PACKED4[k] | WO | INPUT[4k+j] = bits 8j+7..8j (signed), j = 0..3; only if FEATURES bit 0 |
 
 - At most 1024 inputs (the INPUT window); larger networks are rejected by the generator.
 - With B < 16 (`--bits`) an input written (INPUT or a half of INPUT_PACKED) is saturated to B bits,
   and INPUT reads back the saturated value. The outputs are 16 bit for every B (section 1).
+- INPUT_PACKED4 writes four inputs of 8 bits at once, so the bus keeps up with a network that takes
+  four values per cycle. A core has it (FEATURES bit 0) if B <= 8 and its input beat has at least
+  two values; for an image of several channels: at least two pixels per beat (`--in-beat`) and a
+  number of pixels that is a multiple of four.
 - Double buffering: inputs can be written into the FILL buffer at any time. START (while idle)
   runs the network on FILL, makes it BUF and toggles FILL. The results go to the output buffer
   BUF and stay there until the second START after it. So the host can write vector n+1 while

@@ -13,6 +13,7 @@
 -- > conv C H W O K ACT, O*C*K*K weights (ONNX order), O biases
 -- > conv C H W O K ACT P, ...                             version 4: zero padding P
 -- > conv C H W O K ACT P G, O*(C/G)*K*K weights, ...       version 5: groups G
+-- >                                                      version 6: as 5, B bits (header line "bits B")
 -- > pool C H W K
 -- > table ACT N, then N values                            Sigmoid / Tanh table (version 3)
 --
@@ -26,27 +27,30 @@
 -- x (W+2P-K+1), zeros outside the image). A network with a grouped
 -- convolution (ONNX group > 1, e.g. depthwise) is version 5: every conv line
 -- has P and an eighth field, the groups G (output o sees input channels
--- (o div (O/G)) * (C/G) .. + C/G - 1; weights O x C/G x K x K). Inputs are in
+-- (o div (O/G)) * (C/G) .. + C/G - 1; weights O x C/G x K x K). A network of B < 16 bits (--bits) is version 6: conv lines as
+-- in version 5 and a header line @bits B@: every layer but the last saturates
+-- to B bits (the last one to 16), as do the inputs. Inputs are in
 -- ONNX's order (an image channel-major) in every version.
 module Gen.Qnet (renderQnet) where
 
 import Numeric (showHex)
 import qualified Data.Vector.Unboxed as U
 
-import Gen.Quant (QConv (..), QLayer (..), QOp (..), actTable, netHashOps, q16)
+import Gen.Quant (Fmt (..), QConv (..), QLayer (..), QOp (..), actTable, netHashOps)
 import Onnx.Chain (Act (..))
 
-renderQnet :: Int -> Int -> [QOp] -> String
-renderQnet frac lanes ops =
+renderQnet :: Fmt -> Int -> [QOp] -> String
+renderQnet fmt@(Fmt bits frac) lanes ops =
   unlines $
-    [ "qnet " ++ (if grouped then "5" else if padded then "4" else if not (null tableActs) then "3" else if cnn then "2" else "1")
-    , "# written by fixfold (Gen.Qnet), Q" ++ show (16 - frac) ++ "." ++ show frac
+    [ "qnet " ++ (if bits < 16 then "6" else if grouped then "5" else if padded then "4" else if not (null tableActs) then "3" else if cnn then "2" else "1")
+    , "# written by fixfold (Gen.Qnet), Q" ++ show (bits - frac) ++ "." ++ show frac
     , "frac " ++ show frac
-    , "hash 0x" ++ showHex (netHashOps (q16 frac) ops) ""
+    , "hash 0x" ++ showHex (netHashOps fmt ops) ""
     , "lanes " ++ show lanes
     , "layers " ++ show (length [() | op <- ops, isMac op])
     ]
-      ++ concat [[unwords ["table", act a, show (U.length tb)], row tb] | a <- tableActs, Just tb <- [actTable (q16 frac) a]]
+      ++ ["bits " ++ show bits | bits < 16]
+      ++ concat [[unwords ["table", act a, show (U.length tb)], row tb] | a <- tableActs, Just tb <- [actTable fmt a]]
       ++ concatMap opLines ops
   where
     acts = concatMap opActs ops
@@ -56,7 +60,7 @@ renderQnet frac lanes ops =
     tableActs = [a | a <- [Sigmoid, Tanh], a `elem` acts]
     cnn = any (not . isDense) ops
     padded = or [qcP c > 0 | QConvOp c <- ops]
-    grouped = or [qcG c > 1 | QConvOp c <- ops]
+    grouped = bits < 16 || or [qcG c > 1 | QConvOp c <- ops]
     isDense (QDense _) = True
     isDense _ = False
     isMac (QPool {}) = False

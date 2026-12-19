@@ -5,6 +5,10 @@
 - The generated nn_core can overlap runs (`Blocks.Avalon` of fixfold-blocks 0.1.5;
   docs/formats.md, section 5): a host that writes CTRL = 3 gets the network's throughput instead of
   its latency per vector. `make golden-avalon` tests it.
+- Cores of at most 8 bits (`--bits 8`) take four inputs per bus word (INPUT_PACKED4, FEATURES;
+  needs the next fixfold-blocks, docs/formats.md, section 5).
+- `generate --qnet` also for `--bits` < 16 (network.qnet version 6, with a line `bits B`).
+- Library: `Gen.Qnet.renderQnet` takes the format (`Fmt`) instead of the fractional bits.
 
 ## 0.3.0.0 (2026-12-18)
 
