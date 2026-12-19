@@ -1,6 +1,6 @@
 # Changelog of fixfold-blocks
 
-## Unreleased
+## 0.1.6.0 (2026-12-19)
 
 - `Blocks.Avalon`: INPUT_PACKED4 (0x3800), four inputs of 8 bits per bus word, for networks with
   inputs of at most 8 bits and at least two values per beat; the new register FEATURES (0x002C) tells
