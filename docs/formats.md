@@ -162,7 +162,7 @@ offsets:
 | 0x0020 | ARGMAX0 | RO | argmax of output buffer 0 |
 | 0x0024 | ARGMAX1 | RO | argmax of output buffer 1 |
 | 0x0028 | DONE_COUNT | RO | completed inferences (wraps) |
-| 0x002C | FEATURES | RO | bit 0: INPUT_PACKED4 is there (0 in cores before fixfold-blocks 0.1.6) |
+| 0x002C | FEATURES | RO | bit 0: INPUT_PACKED4 is there (0 in cores before fixfold-blocks 0.1.6); bit 1: a gate network (section 6), the inputs are pixels 0..255, unsigned in every input register |
 | 0x1000 + 4i | INPUT[i] | RW | input i of the FILL buffer, sign-extended (reads while idle only) |
 | 0x2000 + 4o | OUTPUT0[o] | RO | output o of buffer 0, sign-extended |
 | 0x2800 + 4o | OUTPUT1[o] | RO | output o of buffer 1, sign-extended |
@@ -197,8 +197,7 @@ offsets:
 A logic gate network computes with single bits: an 8-bit image becomes bit planes, convolutions made
 of two-input gates follow, and one linear layer adds the weights of the bits that are set. No
 multipliers. fixfold recognises such a model by the ONNX domain `fixfold.gates`; `check`, `golden`,
-`c` and `generate` take it like any other (`--stream`, `--top nncore`, `--qnet` and `--in-beat` are
-not there yet).
+`c` and `generate` take it like any other (not `--stream`, `--qnet` and `--pe`).
 
 **ONNX graph**, a chain:
 
@@ -233,7 +232,10 @@ K, d, q (1 without pooling), leaves, gates; `0x8603`, inputs, outputs, weights (
 hold one bit per image. `NAME_forward_batch` computes 64 images at once with plain `uint64_t`, more
 with `-DFIXFOLD_GATES_BYTES=16`, `32` or `64` (GCC, Clang).
 
-**Clash** (`Gen.GatesClash`, `Blocks.Gates`): a stream of one pixel per cycle. `--simd S` is the number
+**Clash** (`Gen.GatesClash`, `Blocks.Gates`): a stream of `--in-beat` 1, 2 or 4 pixels per cycle (2
+and 4: the first convolution needs 2 x 2 pooling, an image width they divide and a kernel of at most
+3 x 3 or 5 x 5; its gates are there 2 or 4 times, those of the second convolution 2 times with 4).
+With `--top nncore` the network is behind the register map of section 5. `--simd S` is the number
 of bits per cycle in the linear layer (default: as many as it needs to keep up with the pixels).
 `NAME.linear.weights` has one ROM word per cycle: positions of the last image in raster order, S
 channels per word, output-major.

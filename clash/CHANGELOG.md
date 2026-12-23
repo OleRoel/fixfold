@@ -4,6 +4,9 @@
 
 - `Blocks.Gates`: logic gate networks: bit planes (`planes`), trees of two-input gates (`kernels`), and
   a linear layer on bits without multipliers (`bitLinear`).
+- `Blocks.Wide.padWide`: zero padding on a stream of several pixels per beat.
+- `Blocks.Avalon.nnCoreAvalonPixels`: the register map for networks whose inputs are pixels, 0..255
+  (FEATURES bit 1).
 - `Blocks.Measure`: networks with inputs of any numeric type, not only `Signed`.
 
 ## 0.1.6.0 (2026-12-19)

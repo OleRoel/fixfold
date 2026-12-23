@@ -27,7 +27,8 @@
 -- >  0x0020 ARGMAX0    RO  first maximal output of buffer 0
 -- >  0x0024 ARGMAX1    RO  same for buffer 1
 -- >  0x0028 DONE_COUNT RO  completed inferences (wraps)
--- >  0x002C FEATURES   RO  bit0 INPUT_PACKED4 is there (0 in cores without this register)
+-- >  0x002C FEATURES   RO  bit0 INPUT_PACKED4 is there (0 in cores without this register),
+-- >                         bit1 the inputs are pixels, 0..255 ('nnCoreAvalonPixels')
 -- >  0x1000 + 4*i      RW  INPUT[i] of the FILL buffer (sign-extended; reads only while idle)
 -- >                         (inputs of bi < 16 bits: bits 15..0 saturated to bi bits)
 -- >  0x2000 + 4*o      RO  OUTPUT[o] of buffer 0
@@ -83,6 +84,7 @@
 module Blocks.Avalon
   ( Header (..)
   , nnCoreAvalon
+  , nnCoreAvalonPixels
   , avalonOverhead
   , coreId
   ) where
@@ -159,7 +161,34 @@ nnCoreAvalon
   -> Block dom (Vec pin (Signed bi)) (Vec pe Value)
   -> Signal dom (BitVector 12) -> Signal dom Bit -> Signal dom Bit -> Signal dom (BitVector 32)
   -> Signal dom (BitVector 32)
-nnCoreAvalon hdr net addr _rd wr wdata = readdata
+nnCoreAvalon = nnCore @ni @pin @nf @pe @plane @bi False
+
+-- | 'nnCoreAvalon' for a network whose inputs are pixels, 0..255 (a gate
+-- network, 'Blocks.Gates'): INPUT and the packed writes take 0..255 (values
+-- outside are clamped), INPUT_PACKED4 four unsigned bytes; INPUT reads give
+-- 0..255. The outputs are as always.
+nnCoreAvalonPixels
+  :: forall ni pin nf pe dom.
+     ( HiddenClockResetEnable dom, KnownNat ni, KnownNat pin, KnownNat nf, KnownNat pe
+     , 1 <= ni, 1 <= pin, 1 <= nf, 1 <= pe )
+  => Header
+  -> Block dom (Vec pin (Unsigned 8)) (Vec pe Value)
+  -> Signal dom (BitVector 12) -> Signal dom Bit -> Signal dom Bit -> Signal dom (BitVector 32)
+  -> Signal dom (BitVector 32)
+nnCoreAvalonPixels hdr net = nnCore @ni @pin @nf @pe @0 @8 True hdr (\(i, r) -> net (fmap (fmap (map bitCoerce)) i, r))
+
+-- | Both; pixels: a stored input is the bit pattern of an unsigned byte.
+nnCore
+  :: forall ni pin nf pe plane bi dom.
+     ( HiddenClockResetEnable dom
+     , KnownNat ni, KnownNat pin, KnownNat nf, KnownNat pe, KnownNat plane, KnownNat bi
+     , 1 <= ni, 1 <= pin, 1 <= nf, 1 <= pe, 1 <= bi, bi <= 16 )
+  => Bool
+  -> Header
+  -> Block dom (Vec pin (Signed bi)) (Vec pe Value)
+  -> Signal dom (BitVector 12) -> Signal dom Bit -> Signal dom Bit -> Signal dom (BitVector 32)
+  -> Signal dom (BitVector 32)
+nnCore pixels hdr net addr _rd wr wdata = readdata
   where
     (rdAddr, bankWr, netIn, readdata) =
       unbundle (mealy step s0 (bundle (addr, bitToBool <$> wr, wdata, bundle ramRd, netOut, netReady)))
@@ -206,7 +235,7 @@ nnCoreAvalon hdr net addr _rd wr wdata = readdata
         -- four inputs of 8 bits per word
         lo4 = shiftL (idx .&. 511) 2
         inPacked4 = packed4 && region == 3 && testBit idx 9 && lo4 < nIn
-        bytes = map (narrow . resize) (reverse (unpack wd :: Vec 4 (Signed 8)))
+        bytes = map (if pixels then resize else narrow . resize) (reverse (unpack wd :: Vec 4 (Signed 8)))
         hiValid = loI + 1 < nIn
         loHalf = narrow (unpack (slice d15 d0 wd) :: Value)
         hiHalf = narrow (unpack (slice d31 d16 wd) :: Value)
@@ -288,7 +317,7 @@ nnCoreAvalon hdr net addr _rd wr wdata = readdata
           (0, 8) -> zeroExtend (pack (sArg s !! (0 :: Int)))
           (0, 9) -> zeroExtend (pack (sArg s !! (1 :: Int)))
           (0, 10) -> pack (sCount s)
-          (0, 11) -> if packed4 then 1 else 0
+          (0, 11) -> (if packed4 then 1 else 0) .|. (if pixels then 2 else 0)
           _ | inOutput ->
                 let o = outIx
                     g = o `div` natToNum @pe
@@ -300,7 +329,8 @@ nnCoreAvalon hdr net addr _rd wr wdata = readdata
           | not busy && inInput = FromIn (bankOf idx)
           | otherwise = FromReg
         rdData = case sRdSel s of
-          FromIn j -> pack (resize (ram !! j) :: Signed 32)
+          FromIn j | pixels -> pack (resize (ram !! j) :: Signed 32) .&. 0xFF
+                   | otherwise -> pack (resize (ram !! j) :: Signed 32)
           FromReg -> sRdReg s
 
         base' = s { sQ0 = q0', sQ1 = q1'
@@ -325,6 +355,7 @@ nnCoreAvalon hdr net addr _rd wr wdata = readdata
     -- an input written over the bus, saturated to bi bits (16: unchanged)
     narrow :: Value -> Signed bi
     narrow v
+      | pixels = if v < 0 then 0 else if v > 255 then -1 else unpack (resize (pack v))
       | v > resize (maxBound :: Signed bi) = maxBound
       | v < resize (minBound :: Signed bi) = minBound
       | otherwise = resize v

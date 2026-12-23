@@ -19,6 +19,7 @@ module Blocks.Gates
   , Kernel
   , planes
   , kernels
+  , kernelsWide
   , Tree
   , bitLinear
   ) where
@@ -38,8 +39,9 @@ type Gate = BitVector 4
 type Kernel m = (Vec 8 (Index m), Vec 4 Gate, Vec 2 Gate, Gate)
 
 -- | A pixel as bit planes: plane i is (pixel >= threshold i).
-planes :: Vec p (Unsigned 8) -> Vec 1 (Unsigned 8) -> Vec p Bit
-planes ts px = map (\t -> boolToBit (head px >= t)) ts
+-- n pixels per beat give their planes one pixel after the other.
+planes :: Vec p (Unsigned 8) -> Vec n (Unsigned 8) -> Vec (n * p) Bit
+planes ts = concatMap (\px -> map (\t -> boolToBit (px >= t)) ts)
 
 gate :: Gate -> Bit -> Bit -> Bit
 gate t a b = t ! (bitCoerce (a, b) :: Index 4)
@@ -53,6 +55,10 @@ kernel xs (leaves, g4, g2, g1) = head (level (singleton g1) (level g2 (level g4 
 -- | All kernels on one window, combinational.
 kernels :: KnownNat m => Vec o (Kernel m) -> Vec m Bit -> Vec o Bit
 kernels ks xs = map (kernel xs) ks
+
+-- | 'kernels' on the n windows of a beat ('Blocks.Wide.windowWide').
+kernelsWide :: forall n o m. (KnownNat n, KnownNat m) => Vec o (Kernel m) -> Vec (n * m) Bit -> Vec (n * o) Bit
+kernelsWide ks = concatMap (kernels ks) . unconcat (SNat @m)
 
 -- | Sum of 2^d values as an adder tree, one bit wider per level.
 class KnownNat d => Tree d where

@@ -55,7 +55,9 @@ That is a compile error, not a simulation bug.
 
 **Scope and limits.** Supported: Gemm, MatMul, Add (as bias), Relu, LeakyRelu (alpha 2^-k),
 Sigmoid, Tanh, Conv (with padding, grouped and depthwise), MaxPool, Flatten, Reshape, Identity,
-Dropout, and a final Softmax/LogSoftmax (dropped, because argmax does not change). The graph must be a chain:
+Dropout, and a final Softmax/LogSoftmax (dropped, because argmax does not change); also logic gate
+networks (convolutions of two-input gates and one linear layer, no multipliers; docs/formats.md,
+section 6). The graph must be a chain:
 no branches or residual connections yet. Quantization is post-training, from a float model;
 QDQ / QLinear nodes are not read. This is a research project, not a product.
 

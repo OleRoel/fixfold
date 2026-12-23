@@ -5,7 +5,8 @@
 - Logic gate networks (docs/formats.md, section 6): models with the ONNX function
   `fixfold.gates.LogicConv` (scripts/gates_onnx.py), bit planes, gate convolutions and one linear
   layer. `check`, `golden`, `c` (bit-sliced, `NAME_forward_batch`) and `generate` (a streaming
-  pipeline without multipliers; needs `Blocks.Gates` of the next fixfold-blocks). Tested by
+  pipeline without multipliers, `--in-beat` 1, 2 or 4 pixels, also `--top nncore`; needs `Blocks.Gates`
+  of the next fixfold-blocks). Tested by
   `make gates-test`. The hashes and the generated code of other networks are unchanged.
 - The importer reads uint64 tensors.
 

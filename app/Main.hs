@@ -367,25 +367,37 @@ generateGates path (GenArgs out o gold qnet blocksDir) m = do
   let fmt = optsFmt o
       die' e = hPutStrLn stderr (path ++ ": " ++ e) >> exitFailure
   q <- readGates path fmt m
-  when (oTop o == TopNNCore || qnet || gold /= Nothing || oPe o /= Nothing || oInBeat o `notElem` [Nothing, Just 1]) $
-    die' "a gate network: --top nncore, --golden, --qnet, --pe and --in-beat are not there yet"
+  when (qnet || oPe o /= Nothing) $ die' "a gate network: --qnet and --pe do not apply"
+  when (gold /= Nothing && not nncore) $ die' "--golden needs --top nncore"
+  when (nncore && refIn (gateRef fmt q) > 1024) $ die' "--top nncore: at most 1024 inputs (docs/formats.md, section 5)"
+  let inBeat = maybe 1 id (oInBeat o)
   par <- case oSimd o of
-    Nothing -> pure (defaultPar q)
+    Nothing -> pure (defaultPar inBeat q)
     Just [s] -> pure s
     Just _ -> die' "a gate network takes one --simd: bits per cycle of the linear layer"
-  let go = GateOpts (oModule o) (oSource o) par (oCycles o)
+  let g0 = GateOpts (oModule o) (oSource o) par inBeat nncore (oCycles o) (oCoreCycles o)
       write g = createDirectoryIfMissing True out >> forM_ (renderGatesClash g fmt q) (\(f, text) -> writeFile (out </> f) text)
-  forM_ (gatesProblem go q) die'
-  write go
-  (lat, thr) <- case oCycles o of
+  forM_ (gatesProblem g0 q) die'
+  write g0
+  blocks <- maybe defaultBlocks (fmap BlocksDir . makeAbsolute) blocksDir
+  let measuring what = putStrLn ("measuring " ++ what ++ " in simulation (" ++ describeBlocks blocks ++ ") ...") >> hFlush stdout
+  cyc@(lat, thr) <- case oCycles o of
     Just c -> pure c
-    Nothing -> do
-      blocks <- maybe defaultBlocks (fmap BlocksDir . makeAbsolute) blocksDir
-      putStrLn ("measuring the cycle counts in simulation (" ++ describeBlocks blocks ++ ") ...")
-      hFlush stdout
-      measureNet blocks (oModule o) (renderGatesClash go fmt q) >>= either die' pure
-  write go {goCycles = Just (lat, thr)}
+    Nothing -> measuring "the cycle counts" >> measureNet blocks (oModule o) (renderGatesClash g0 fmt q) >>= either die' pure
+  let g1 = g0 {goCycles = Just cyc}
+  core <- case oCoreCycles o of
+    Nothing | nncore -> measuring "CYCLES over the bus" >> measureCore blocks (oModule o) (renderGatesClash g1 fmt q) >>= either die' (pure . Just)
+    c -> pure c
+  let g2 = g1 {goCoreCycles = core}
+  write g2
+  forM_ gold $ \f -> do
+    txt <- readFile f
+    case parseGolden txt >>= \g -> let xs = [x | (x, _, _) <- gVectors g] in checkInputs ((\v -> v >= 0 && v <= 255), "0..255") f (gateRef fmt q) xs >> pure xs of
+      Left e -> die' e
+      Right xs -> writeFile (out </> "golden.txt")
+        (unlines [if take 7 ln == "cycles " then "cycles " ++ show (maybe 0 id core) else ln | ln <- lines (renderGoldenRef fmt (gateRef fmt q) xs)])
   mapM_ putStrLn (describeGates fmt q)
-  putStrLn ("network hash 0x" ++ showHex (gateHash fmt q) "" ++ ", " ++ show par ++ " bits per cycle in the linear layer, 1 image / "
-            ++ show thr ++ " cycles, latency " ++ show lat ++ " cycles")
-  putStrLn ("wrote " ++ intercalate ", " [out </> f | (f, _) <- renderGatesClash go fmt q])
+  putStrLn ("network hash 0x" ++ showHex (gateHash fmt q) "" ++ ", " ++ show inBeat ++ " pixel(s) per beat, " ++ show par ++ " bits per cycle in the linear layer, 1 image / "
+            ++ show thr ++ " cycles, latency " ++ show lat ++ " cycles" ++ maybe "" (\c -> ", CYCLES " ++ show c) core)
+  putStrLn ("wrote " ++ intercalate ", " [out </> f | (f, _) <- renderGatesClash g2 fmt q])
+  where nncore = oTop o == TopNNCore

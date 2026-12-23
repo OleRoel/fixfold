@@ -24,18 +24,21 @@ data GateOpts = GateOpts
   { goModule :: String
   , goSource :: String
   , goPar    :: Int -- ^ bits per cycle of the linear layer (a power of two that divides the last convolution's kernels)
+  , goInBeat :: Int -- ^ pixels per beat: 1, 2 or 4
+  , goNNCore :: Bool -- ^ also NNCore.hs ('Blocks.Avalon.nnCoreAvalonPixels')
   , goCycles :: Maybe (Int, Int) -- ^ latency, cycles per image (measured)
+  , goCoreCycles :: Maybe Int -- ^ CYCLES over the bus (measured)
   }
 
 -- | The fewest bits per cycle with which the linear layer keeps up with the
--- first convolution (one pixel per cycle, padding included).
-defaultPar :: QGateNet -> Int
-defaultPar n = case [p | p <- divisors, gateFeatures n `div` p <= pixels] of
+-- first convolution (padding included), for p pixels per beat.
+defaultPar :: Int -> QGateNet -> Int
+defaultPar inBeat n = case [p | p <- divisors, gateFeatures n `div` p <= pixels] of
   p : _ -> p
   [] -> last (1 : divisors)
   where
     divisors = [p | e <- [0 .. 12 :: Int], let p = 2 ^ e, lastKernels n `mod` p == 0]
-    pixels = maximum (1 : [(gcH c + 2 * (gcK c `div` 2)) * (gcW c + 2 * (gcK c `div` 2)) | c <- take 1 (qgConvs n)])
+    pixels = maximum (1 : [(gcH c + 2 * (gcK c `div` 2)) * (if inBeat > 1 then gcW c `div` inBeat + 1 else gcW c + 2 * (gcK c `div` 2)) | c <- take 1 (qgConvs n)])
 
 lastKernels :: QGateNet -> Int
 lastKernels n = maximum (1 : map gcO (take 1 (reverse (qgConvs n))))
@@ -46,13 +49,21 @@ gatesProblem o n
   | any ((/= 3) . gcDepth) (qgConvs n) = Just "the Clash target has kernels of depth 3 only (7 gates)"
   | goPar o < 1 || 2 ^ log2 (goPar o) /= goPar o || lastKernels n `mod` goPar o /= 0 =
       Just ("--simd " ++ show (goPar o) ++ ": must be a power of two that divides the " ++ show (lastKernels n) ++ " kernels of the last convolution")
+  | goInBeat o `notElem` [1, 2, 4] = Just ("--in-beat " ++ show (goInBeat o) ++ ": a gate network takes 1, 2 or 4 pixels per beat")
+  | goInBeat o > 1, c : _ <- qgConvs n, not (wideOk (goInBeat o) c) =
+      Just ("--in-beat " ++ show (goInBeat o) ++ ": needs a first convolution with 2x2 pooling, an image width it divides and a kernel of at most "
+              ++ show (goInBeat o `div` 2 * 2 + 1) ++ "x" ++ show (goInBeat o `div` 2 * 2 + 1))
   | otherwise = Nothing
+
+-- | Whether a convolution can take p pixels per beat ('Blocks.Wide').
+wideOk :: Int -> GateConv -> Bool
+wideOk p c = gcPool c == 2 && gcW c `mod` p == 0 && gcH c >= 2 && 2 * (gcK c `div` 2) <= p
 
 log2 :: Int -> Int
 log2 v = length (takeWhile (< v) (iterate (* 2) 1))
 
 renderGatesClash :: GateOpts -> Fmt -> QGateNet -> [(FilePath, String)]
-renderGatesClash o fmt n = [(m ++ ".hs", unlines top), (m ++ ".linear.weights", rom)]
+renderGatesClash o fmt n = (m ++ ".hs", unlines top) : [("NNCore.hs", unlines nncore) | goNNCore o] ++ [(m ++ ".linear.weights", rom)]
   where
     m = goModule o
     l = qgLinear n
@@ -74,6 +85,11 @@ renderGatesClash o fmt n = [(m ++ ".hs", unlines top), (m ++ ".linear.weights", 
     -- (a one-word ROM gets a second line, see Blocks.Rom.blobRom)
     rom = unlines (map (unwords . map show) (romRows ++ [replicate (nOut * par) 0 | length romRows == 1]))
     convs = zip [1 :: Int ..] (qgConvs n)
+    -- pixels per beat into every convolution: 4 -> 2 -> 1 with the poolings; back to 1 where a convolution cannot
+    beats = go' (goInBeat o) (qgConvs n)
+    go' p (c : cs) = let p' = if wideOk p c then p else 1 in p' : go' (max 1 (p' `div` 2)) cs
+    go' _ [] = []
+    wideConvs = [(k, c, p, next) | ((k, c), p, next) <- zip3 convs beats (drop 1 beats ++ [1])]
     lit fs = let s = concat [bin w v | (v, w) <- fs] in "(0b" ++ s ++ " :: BitVector " ++ show (length s) ++ ")"
     bin w v = [if odd (v `div` 2 ^ b) then '1' else '0' | b <- [w - 1, w - 2 .. 0 :: Int]]
     -- the window has element (row * K + column) * C + channel
@@ -87,6 +103,17 @@ renderGatesClash o fmt n = [(m ++ ".hs", unlines top), (m ++ ".linear.weights", 
           , "-- | Convolution " ++ show k ++ ": per kernel its 8 leaves (window indices), then its gates."
           , "kernels" ++ show k ++ " :: Vec " ++ show (gcO c) ++ " (Kernel " ++ show size ++ ")"
           , "kernels" ++ show k ++ " = $(listToVecTH [" ++ intercalate "\n  , " [lit (one j) | j <- [0 .. gcO c - 1]] ++ "]) & map unpack" ]
+    wide (k, c, p, next)
+      | p == 1 = convLines (k, c)
+      | otherwise =
+          let (kk, z) = (gcK c, gcK c `div` 2)
+              (hc, wc, m2) = (gcH c `div` 2 * 2, gcW c, p `div` 2)
+              nums = concatMap (\v -> " @" ++ show v)
+           in ["  |> padWide" ++ nums [p, z, gcH c, gcW c, gcC c] | z > 0]
+                ++ ["  |> windowWide" ++ nums [p, kk, gcH c + 2 * z, if z > 0 then gcW c + p else gcW c, gcC c, hc, wc]]
+                ++ ["  |> mapS (kernelsWide" ++ nums [p] ++ " kernels" ++ show k ++ ")"]
+                ++ ["  |> maxPoolWide" ++ nums [m2, hc, wc, gcO c]]
+                ++ ["  |> narrow" ++ nums [4, m2, gcO c] | m2 > next]
     convLines (k, c) =
       let (kk, p, q) = (gcK c, gcK c `div` 2, gcPool c)
           (h', w') = gateOutSize c
@@ -111,7 +138,7 @@ renderGatesClash o fmt n = [(m ++ ".hs", unlines top), (m ++ ".linear.weights", 
       ]
         ++ ["-- " ++ d | d <- describeGates fmt n]
         ++
-      [ "-- Input: one pixel (0..255) per beat; output: one beat of " ++ show nOut ++ " values, 16 bit, " ++ show (fmtFrac fmt) ++ " fractional bits."
+      [ "-- Input: " ++ show (goInBeat o) ++ " pixel(s) (0..255) per beat; output: one beat of " ++ show nOut ++ " values, 16 bit, " ++ show (fmtFrac fmt) ++ " fractional bits."
       , "module " ++ m
           ++ " (topEntity, net, InBeats, OutBeats, InPlane, netHash, fracBits, valueBits, layerCount, maxMacs, throughputCycles, latencyCycles) where"
       , ""
@@ -120,16 +147,19 @@ renderGatesClash o fmt n = [(m ++ ".hs", unlines top), (m ++ ".linear.weights", 
       , ""
       , "import Blocks.Domain (Dom100)"
       , "import Blocks.Fixed (Value)"
-      , "import Blocks.Gates (Kernel, bitLinear, kernels, planes)"
+      , "import Blocks.Gates (Kernel, bitLinear, " ++ (if 1 `elem` beats then "kernels, " else "") ++ (if any (> 1) beats then "kernelsWide, " else "") ++ "planes)"
       , "import Blocks.Rom (blobRom, loadRomB)"
       , "import Blocks.Stream (Block, mapS, " ++ (if any ((== 1) . gcPool) (qgConvs n) then "skid, " else "") ++ "(|>))"
-      , "import Blocks.Window (" ++ intercalate ", " (["maxPool" | any ((> 1) . gcPool) (qgConvs n)] ++ ["pad" | any ((> 1) . gcK) (qgConvs n)] ++ ["slidingWindowCrop"]) ++ ")"
-      , ""
-      , "net :: HiddenClockResetEnable dom => Block dom (Vec 1 (Unsigned 8)) (Vec " ++ show nOut ++ " Value)"
+      ]
+        ++ ["import Blocks.Wide (" ++ intercalate ", " (["maxPoolWide"] ++ ["narrow" | or [p `div` 2 > x | (_, _, p, x) <- wideConvs]] ++ ["padWide" | or [p > 1 && gcK c > 1 | (_, c, p, _) <- wideConvs]] ++ ["windowWide"]) ++ ")" | any (> 1) beats]
+        ++ ["import Blocks.Window (" ++ intercalate ", " (["maxPool" | any ((> 1) . gcPool) narrows] ++ ["pad" | any ((> 1) . gcK) narrows] ++ ["slidingWindowCrop"]) ++ ")" | not (null narrows)]
+        ++
+      [ ""
+      , "net :: HiddenClockResetEnable dom => Block dom (Vec " ++ show (goInBeat o) ++ " (Unsigned 8)) (Vec " ++ show nOut ++ " Value)"
       , "net ="
       , "  mapS (planes thresholds)"
       ]
-        ++ concatMap convLines convs
+        ++ concatMap wide wideConvs
         ++
       [ "  -- " ++ show positions ++ " positions, " ++ show steps ++ " cycles each, " ++ show par ++ " bits per cycle"
       , "  |> bitLinear @" ++ intercalate " @" (map show [positions, steps, log2 par, nOut, bits, accBits])
@@ -154,7 +184,7 @@ renderGatesClash o fmt n = [(m ++ ".hs", unlines top), (m ++ ".linear.weights", 
       , "valueBits = " ++ show bits
       , ""
       , "-- | Beats per image and per output; InPlane 0: input i of the network is stream value i."
-      , "type InBeats = " ++ show (gateIn n)
+      , "type InBeats = " ++ show (gateIn n `div` goInBeat o)
       , "type OutBeats = 1"
       , "type InPlane = 0"
       , ""
@@ -171,7 +201,7 @@ renderGatesClash o fmt n = [(m ++ ".hs", unlines top), (m ++ ".linear.weights", 
       , ""
       , "topEntity"
       , "  :: Clock Dom100 -> Reset Dom100 -> Enable Dom100"
-      , "  -> Signal Dom100 (Maybe (Vec 1 (Unsigned 8))) -- ^ input stream"
+      , "  -> Signal Dom100 (Maybe (Vec " ++ show (goInBeat o) ++ " (Unsigned 8))) -- ^ input stream"
       , "  -> Signal Dom100 Bool -- ^ ready from downstream"
       , "  -> (Signal Dom100 (Maybe (Vec " ++ show nOut ++ " Value)), Signal Dom100 Bool)"
       , "topEntity = exposeClockResetEnable (curry net)"
@@ -181,6 +211,54 @@ renderGatesClash o fmt n = [(m ++ ".hs", unlines top), (m ++ ".linear.weights", 
       , "    { t_name = " ++ show (snake m)
       , "    , t_inputs = [PortName \"clk\", PortName \"rst\", PortName \"en\", PortName \"in_data\", PortName \"out_ready\"]"
       , "    , t_output = PortProduct \"\" [PortName \"out_data\", PortName \"in_ready\"]"
+      , "    }) #-}"
+      ]
+    narrows = [c | (_, c, 1, _) <- wideConvs]
+    nncore =
+      [ "{-# LANGUAGE NoImplicitPrelude #-}"
+      , ""
+      , "-- | Generated by fixfold from " ++ goSource o ++ ". Do not edit."
+      , "-- Output of fixfold: use it, and the hardware built from it, under terms of your choice"
+      , "-- (fixfold Output Exception)."
+      , "--"
+      , "-- The gate network of " ++ m ++ " behind fixfold's Avalon-MM register map (Blocks.Avalon,"
+      , "-- docs/formats.md section 5; the inputs are pixels, 0..255): entity nn_core."
+      , "module NNCore (topEntity, core, expectedCycles, cyclesMeasured) where"
+      , ""
+      , "import Clash.Prelude"
+      , ""
+      , "import Blocks.Avalon (Header (..), nnCoreAvalonPixels)"
+      , "import Blocks.Domain (Dom100)"
+      , "import qualified " ++ m ++ " as N"
+      , ""
+      , "-- | CYCLES register value of every inference, measured over the bus (fixfold generate)."
+      , "expectedCycles :: Int"
+      , "expectedCycles = " ++ show (maybe 0 id (goCoreCycles o))
+      , ""
+      , "cyclesMeasured :: Bool"
+      , "cyclesMeasured = True"
+      , ""
+      , "core"
+      , "  :: HiddenClockResetEnable dom"
+      , "  => Signal dom (BitVector 12) -> Signal dom Bit -> Signal dom Bit"
+      , "  -> Signal dom (BitVector 32) -> Signal dom (BitVector 32)"
+      , "core = nnCoreAvalonPixels @N.InBeats @_ @N.OutBeats hdr N.net"
+      , "  where"
+      , "    hdr = Header (fromInteger N.netHash) (fromIntegral N.fracBits) (fromIntegral N.valueBits) (fromIntegral N.layerCount) 0"
+      , ""
+      , "topEntity"
+      , "  :: Clock Dom100 -> Reset Dom100"
+      , "  -> Signal Dom100 (BitVector 12) -> Signal Dom100 Bit -> Signal Dom100 Bit"
+      , "  -> Signal Dom100 (BitVector 32) -> Signal Dom100 (BitVector 32)"
+      , "topEntity clk rst = withClockResetEnable clk rst enableGen core"
+      , "{-# OPAQUE topEntity #-}"
+      , "{-# ANN topEntity"
+      , "  (Synthesize"
+      , "    { t_name   = \"nn_core\""
+      , "    , t_inputs = [ PortName \"clk\", PortName \"reset\""
+      , "                 , PortName \"avs_address\", PortName \"avs_read\""
+      , "                 , PortName \"avs_write\", PortName \"avs_writedata\" ]"
+      , "    , t_output = PortName \"avs_readdata\""
       , "    }) #-}"
       ]
     snake = concatMap (\c -> if c `elem` ['A' .. 'Z'] then ['_', toEnum (fromEnum c + 32)] else [c]) . lowerFirst

@@ -278,20 +278,21 @@ c-test: build ref-check ref-check-bits ## Generated C (fixfold c) against golden
 	if [ $$fail = 0 ]; then echo "c-test: PASS"; else echo "c-test: FAIL"; exit 1; fi
 
 # Logic gate networks (docs/formats.md, section 6): random models with every gate type, name:frac:simd
-# (--simd of the simulated design, - = default)
+# (--simd of the simulated design, - = default):in-beat (pixels per beat)
 GATES_DIR = build/gates-test
-GATES_RUNS = g1:7:- g1:7:16 g2:5:1 g3:2:8
+GATES_RUNS = g1:7:-:1 g1:7:16:4 g1:7:-:2 g2:5:1:1 g3:2:8:1 g4:7:8:4
 
 gates-test: build ## Logic gate networks: reference model vs ONNX Runtime, generated C and the simulated design against golden files
 	$(PY) scripts/gates_onnx.py models $(GATES_DIR)
 	@for r in $(GATES_RUNS); do \
-	  m=$${r%%:*}; r=$${r#*:}; f=$${r%%:*}; s=$${r#*:}; d=$(GATES_DIR); a=$$([ "$$s" = - ] || echo "--simd $$s"); \
+	  m=$${r%%:*}; r=$${r#*:}; f=$${r%%:*}; r=$${r#*:}; s=$${r%%:*}; w=$${r#*:}; d=$(GATES_DIR); a="$$([ "$$s" = - ] || echo "--simd $$s") --in-beat $$w"; \
 	  $(RUN) golden $$d/$$m.onnx $$d/inputs_$$m.txt --bits 8 --frac $$f --out $$d/golden_$$m.txt 2>/dev/null || exit 1; \
 	  $(PY) scripts/gates_onnx.py check $$d/$$m.onnx $$d/golden_$$m.txt || exit 1; \
 	  RUN="$(RUN)" CC="$(CC)" CXX="$(if $(CXX_FOUND),$(CXX))" CROSS_CC="$(CROSS_CC)" QEMU="$(QEMU)" tests/c/run.sh $$m $$d/$$m.onnx $$d/golden_$$m.txt $$d/c || exit 1; \
-	  if $(MAKE) -s --no-print-directory golden ONNX=$$d/$$m.onnx GOLDEN=$$d/golden_$$m.txt GEN_DIR=build/gen-gates GEN_ARGS="--bits 8 --frac $$f $$a" > $$d/log-$$m-$$s.txt 2>&1; \
-	  then grep -E '^(no stalls|random stalls|cycle counts)' $$d/log-$$m-$$s.txt | sed "s/^/$$m $$a  /"; \
-	  else tail -20 $$d/log-$$m-$$s.txt; echo "FAIL ($$d/log-$$m-$$s.txt)"; exit 1; fi; \
+	  for t in golden golden-avalon; do l=$$d/log-$$m-$$s-$$w-$$t.txt; \
+	    if $(MAKE) -s --no-print-directory $$t ONNX=$$d/$$m.onnx GOLDEN=$$d/golden_$$m.txt GEN_DIR=build/gen-gates GEN_ARGS="--bits 8 --frac $$f $$a" > $$l 2>&1; \
+	    then grep -E '^(no stalls|random stalls|cycle counts|plain|bus gaps|START while|overlap|packed)' $$l | sed "s/^/$$m $$a  /"; \
+	    else tail -20 $$l; echo "FAIL ($$l)"; exit 1; fi; done; \
 	done; echo "gates-test: PASS"
 
 # The generated C on an AVR (tests/c/avr): avr-gcc and libsimavr in a container (AVR_IMAGE, built

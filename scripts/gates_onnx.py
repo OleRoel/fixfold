@@ -16,7 +16,7 @@ LogicConv (x [N, C, H, W], leaves int64 [O, 2^depth], gates uint64 [O, 2^depth -
   channel * k * k + row * k + column of the patch. gates[o] holds the gates level by level,
   the leaves' level first; gate g outputs bit 2 a + b of g (g = 8: AND, 14: OR, 6: XOR).
 
-    gates_onnx.py models DIR          random test models g1, g2, g3 with golden inputs (make gates-test)
+    gates_onnx.py models DIR          random test models g1 .. g4 with golden inputs (make gates-test)
     gates_onnx.py check MODEL GOLDEN  a golden file of fixfold against ONNX Runtime
 """
 import sys
@@ -117,6 +117,7 @@ TESTS = {
     "g1": (16, [40, 128, 200], [8, 16], [2, 2], 10, 7),
     "g2": (13, [1, 255], [5, 12], [1, 2], 3, 5),        # odd size, no pooling first, features not a multiple of 64
     "g3": (12, [0, 90, 180, 220], [16, 8], [3, 1], 9, 2),  # a constant plane, 3 x 3 pooling, large weights
+    "g4": (28, [96, 160], [6, 12, 16], [2, 2, 2], 11, 7),   # wide twice (4 -> 2 pixels per beat), then 7 x 7
 }
 
 

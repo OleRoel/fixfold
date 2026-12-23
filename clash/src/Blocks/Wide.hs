@@ -23,6 +23,7 @@
 -- cycle up to p = 4. The blocks behind it are those of a one-pixel stream.
 module Blocks.Wide
   ( windowWide
+  , padWide
   , lanes
   , maxPoolWide
   , narrow
@@ -82,6 +83,45 @@ windowWide (inp, rdy) = (out, up)
                   | otherwise = (0, 0)
              in (colsN, yN, xN, if full then Just (concat (map win indicesI)) else kept, Just (x, map init new))
           _ -> (cols, y, x, kept, Nothing)
+
+-- | 'Blocks.Window.pad' on a wide stream: z rows / columns of zeros around an
+-- h x w image, p pixels per beat, 2 z <= p. The image moves z pixels to the right
+-- within its beats, so a row gets one beat more: (h + 2z) rows of w + p pixels,
+-- of which the last p - 2z columns are extra zeros (crop them: 'windowWide'
+-- with @ho = h@, @wo = w@ for a (2z+1) x (2z+1) kernel). (h + 2z) (w / p + 1)
+-- beats per image, one per cycle. An image starts once its first beat is offered.
+padWide
+  :: forall p z h w c a dom.
+     ( HiddenClockResetEnable dom, KnownNat p, KnownNat z, KnownNat h, KnownNat w, KnownNat c
+     , 1 <= p, 1 <= h, 1 <= Div w p, 2 * z <= p, NFDataX a, Num a )
+  => Block dom (Vec (p * c) a) (Vec (p * c) a)
+padWide (inp, rdy) = (out, up)
+  where
+    (out, up) = unbundle (mealy step s0 (bundle (inp, rdy)))
+
+    -- row, beat, the last z pixels of the beat before, output
+    s0 :: (Index (h + 2 * z), Index (Div w p + 1), Vec z (Vec c a), Maybe (Vec (p * c) a))
+    s0 = (0, 0, repeat (repeat 0), Nothing)
+
+    zI = natToNum @z :: Int
+
+    step (y, b, carry, o) (i, r) = ((y', b', carry', o'), (o, room && needs))
+      where
+        room = isNothing o || r
+        kept = if isJust o && r then Nothing else o
+        inRow = fromEnum y >= zI && fromEnum y < zI + natToNum @h
+        needs = inRow && b /= maxBound
+        waiting = y == 0 && b == 0 && isNothing i
+        go = room && (if needs then isJust i else not waiting)
+        pixels = case i of
+          Just v | needs -> unconcat (SNat @c) v
+          _ -> repeat (repeat 0) :: Vec p (Vec c a)
+        (beat, rest) = splitAt (SNat @p) (carry ++ pixels) :: (Vec p (Vec c a), Vec z (Vec c a))
+        (y', b', carry', o')
+          | not go = (y, b, carry, kept)
+          | b /= maxBound = (y, b + 1, rest, Just (concat beat))
+          | y /= maxBound = (y + 1, 0, rest, Just (concat beat))
+          | otherwise = (0, 0, rest, Just (concat beat))
 
 -- | p copies of a block side by side, one per p-th of the beat. The copies
 -- run in lockstep: all get a beat and the same ready in the same cycle, and

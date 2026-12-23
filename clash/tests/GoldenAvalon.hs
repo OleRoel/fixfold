@@ -117,10 +117,11 @@ busOps g n gaps extraStart =
   withGaps (replicate 4 Nop ++ writes 1) ++ concatMap segment [1 .. n] ++ results n ++ [Rd 0x2 (Idle n), Nop, Nop]
     -- inputs beyond the value width, read back while idle: saturated
     ++ [Wr (0x400 + i) x | (i, x) <- zip [0 ..] probes] ++ [Nop]
-    ++ [Rd (0x400 + i) (Input (max (negate maxV - 1) (min maxV x))) | (i, x) <- zip [0 ..] probes] ++ [Nop]
+    ++ [Rd (0x400 + i) (Input (max minV (min maxV x))) | (i, x) <- zip [0 ..] probes] ++ [Nop]
   where
     vec k = gVectors g !! (k - 1)
-    maxV = 2 ^ (Net.valueBits - 1) - 1
+    -- a gate network (no multipliers) takes pixels
+    (minV, maxV) = if Net.maxMacs == 0 then (0, 255) else (negate (2 ^ (Net.valueBits - 1)), 2 ^ (Net.valueBits - 1) - 1)
     -- (resize keeps the sign bit of a Signed: +-300 tell saturation from it, +-2^15 do not)
     probes = [32767, -32768, 300, -300]
     writes k
@@ -170,7 +171,7 @@ check g (c, v) = case c of
   Ident -> [(0, printf "ID 0x%08x" iv) | iv /= toInteger coreId]
   Hash -> [(0, printf "HASH 0x%08x /= 0x%08x" iv (gHash g)) | iv /= gHash g]
   Format -> [(0, printf "FORMAT 0x%08x /= 0x%08x" iv format) | iv /= format]
-  Features -> [(0, printf "FEATURES 0x%08x" iv) | iv /= (if packed4 g then 1 else 0)]
+  Features -> [(0, printf "FEATURES 0x%08x" iv) | iv /= (if packed4 g then 1 else 0) + (if Net.maxMacs == 0 then 2 else 0)]
   Cycles -> [(0, printf "CYCLES %d /= %d" iv expectedCycles) | iv /= toInteger expectedCycles]
   Input e -> [(0, printf "INPUT read back %d /= %d" (signed32 v) e) | signed32 v /= e]
   Count k -> [(k, printf "DONE_COUNT %d /= %d" iv k) | iv /= toInteger k]

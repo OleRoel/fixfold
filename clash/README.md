@@ -20,6 +20,7 @@ same integers as fixfold's reference model and its C target.
 | `Blocks.Rom` | Weight and bias ROMs: synthesisable (block RAM, or constants in logic), or a plain list in tests |
 | `Blocks.Dense` | The folded dense layer (ONNX Gemm) |
 | `Blocks.Grouped` | A folded layer whose outputs read only some inputs of a beat (grouped and depthwise convolutions) |
+| `Blocks.Gates` | Logic gate networks: bit planes, trees of two-input gates, a linear layer on bits |
 | `Blocks.Window` | CNN image streams: padding, sliding windows, max pooling |
 | `Blocks.Wide` | The same with several pixels per beat, for the first convolution and pooling |
 | `Blocks.Avalon` | A network behind an Avalon-MM register map, for a host processor |
