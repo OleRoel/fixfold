@@ -113,7 +113,7 @@ parseModel bs = do
     firstOut n = case nOuts n of o : _ -> o; [] -> ""
 
 -- TensorProto: dims 1, data_type 2, float_data 4, int32_data 5,
--- int64_data 7, name 8, raw_data 9, double_data 10, data_location 14.
+-- int64_data 7, name 8, raw_data 9, double_data 10, uint64_data 11, data_location 14.
 decodeTensor :: Msg -> Either String Tensor
 decodeTensor m = do
   dims <- intsOf 1 m
@@ -126,11 +126,13 @@ decodeTensor m = do
     (11, r : _) -> Right (map f64 (leWords 8 r))
     (6, r : _) -> Right [fromIntegral (fromIntegral w :: Int32) | w <- leWords 4 r]
     (7, r : _) -> Right (map (fromIntegral . toInt) (leWords 8 r))
+    (13, r : _) -> Right (map fromIntegral (leWords 8 r))
     (1, []) -> realsOf 4 4 m
     (11, []) -> realsOf 8 10 m
     (6, []) -> map fromIntegral <$> intsOf 5 m
     (7, []) -> map fromIntegral <$> intsOf 7 m
-    _ -> Left (ctx ++ ": data type " ++ show dtype ++ " not supported (float, double, int32, int64)")
+    (13, []) -> map fromIntegral <$> intsOf 11 m
+    _ -> Left (ctx ++ ": data type " ++ show dtype ++ " not supported (float, double, int32, int64, uint64)")
   unless (length vals == product dims) $
     Left (ctx ++ ": " ++ show (length vals) ++ " values for shape " ++ show dims)
   Right (Tensor dims (U.fromList vals))

@@ -32,10 +32,14 @@ import Text.Read (readMaybe)
 
 import Gen.C (cFootprint, cNameProblem, cTooLarge, renderC, streamProblem)
 import Gen.Clash
+import Gen.Gates (QGateNet, describeGates, gateHash, gateRef, quantizeGates)
+import Gen.GatesC (renderGatesC)
+import Gen.GatesClash (GateOpts (..), defaultPar, gatesProblem, renderGatesClash)
 import Gen.Qnet (renderQnet)
-import Gen.Golden (Golden (..), Report (..), checkGolden, parseGolden, renderGolden)
+import Gen.Golden (Golden (..), Ref (..), Report (..), checkGoldenRef, netRef, parseGolden, renderGoldenRef)
 import Gen.Quant (Fmt (..), QConv (..), QLayer (..), QOp (..), fmtName, fmtProblem, inRange, netHashOps, q16, qOpIn, quantizeNet)
 import Onnx.Chain (actName, toNet)
+import Onnx.Gates (hasGates, toGateNet)
 import Onnx.Model
 
 import Measure (Blocks (..), defaultBlocks, describeBlocks, measureCore, measureNet)
@@ -123,8 +127,9 @@ genArgs args ga@(GenArgs out o gold qn bl) = case args of
       (a, _ : rest) -> a : splitOn c rest
 
 generate :: FilePath -> GenArgs -> IO ()
-generate path (GenArgs out o0 gold qnet blocksDir) = do
-  m <- readModel path
+generate path ga@(GenArgs out o0 gold qnet blocksDir) = do
+ m <- readModel path
+ if hasGates (mGraph m) then generateGates path ga m else do
   goldTxt <- traverse readFile gold
   let result = do
         (ops, notes) <- toNet (mGraph m)
@@ -196,11 +201,10 @@ check path goldPath fmt = do
   m <- readModel path
   txt <- readFile goldPath
   let result = do
-        (ops, notes) <- toNet (mGraph m)
+        (ref, okValue, _, notes) <- reference fmt m
         g <- either (\e -> Left (goldPath ++ ": " ++ e)) Right (parseGolden txt)
-        let q = quantizeNet fmt ops
-        checkInputs fmt goldPath q [x | (x, _, _) <- gVectors g]
-        Right (checkGolden fmt q g, notes)
+        checkInputs okValue goldPath ref [x | (x, _, _) <- gVectors g]
+        Right (checkGoldenRef fmt ref g, notes)
   case result of
     Left err -> hPutStrLn stderr (path ++ ": " ++ err) >> exitFailure
     Right (r, notes) -> do
@@ -224,16 +228,33 @@ goldArgs opts (fmt, out) = case opts of
   a : _ -> Left ("unknown argument " ++ show a ++ "\n\n" ++ usage)
 
 -- | Every input vector has the network's length, every value is in the format's range.
-checkInputs :: Fmt -> FilePath -> [QOp] -> [[Int]] -> Either String ()
-checkInputs fmt file q xs = do
-  let nIn = case q of l : _ -> qOpIn l; [] -> 0
+checkInputs :: (Int -> Bool, String) -> FilePath -> Ref -> [[Int]] -> Either String ()
+checkInputs (okValue, range) file ref xs = do
+  let nIn = refIn ref
   case [length x | x <- xs, length x /= nIn] of
     [] -> Right ()
     n : _ -> Left (file ++ ": a vector has " ++ show n ++ " inputs, the network " ++ show nIn)
-  case [(k, v) | (k, x) <- zip [1 :: Int ..] xs, v <- take 1 (filter (not . inRange fmt) x)] of
+  case [(k, v) | (k, x) <- zip [1 :: Int ..] xs, v <- take 1 (filter (not . okValue) x)] of
     [] -> Right ()
-    (k, v) : _ -> Left (file ++ ": vector " ++ show k ++ " has the input " ++ show v ++ ", outside " ++ fmtName fmt
-                        ++ " (" ++ show (fmtBits fmt) ++ " bits)")
+    (k, v) : _ -> Left (file ++ ": vector " ++ show k ++ " has the input " ++ show v ++ ", outside " ++ range)
+
+-- | The reference model of a file (a gate network or a chain of layers), the
+-- input values it takes, what it is, notes.
+reference :: Fmt -> Model -> Either String (Ref, (Int -> Bool, String), [String], [String])
+reference fmt m
+  | hasGates (mGraph m) = do
+      q <- quantizeGates fmt <$> toGateNet (mGraph m)
+      Right (gateRef fmt q, (\v -> v >= 0 && v <= 255, "0..255"), describeGates fmt q, [])
+  | otherwise = do
+      (ops, notes) <- toNet (mGraph m)
+      let q = quantizeNet fmt ops
+      Right (netRef fmt q, (inRange fmt, fmtName fmt ++ " (" ++ show (fmtBits fmt) ++ " bits)"), map describeOp q, notes)
+  where
+    describeOp (QDense l) = "dense " ++ show (qIn l) ++ " -> " ++ show (qOut l) ++ " " ++ actName (qAct l)
+    describeOp (QConvOp c) = "conv " ++ show (qcK c) ++ "x" ++ show (qcK c) ++ (if qcP c > 0 then " pad " ++ show (qcP c) else "")
+                             ++ (if qcG c > 1 then " group " ++ show (qcG c) else "") ++ ", " ++ show (qcC c) ++ "x" ++ show (qcH c) ++ "x" ++ show (qcW c)
+                             ++ " -> " ++ show (qcO c) ++ " channels " ++ actName (qcAct c)
+    describeOp (QPool c h w k) = "maxpool " ++ show k ++ "x" ++ show k ++ " on " ++ show c ++ "x" ++ show h ++ "x" ++ show w
 
 -- | A golden file of the reference model ('Gen.Quant.forwardNet') on the
 -- input vectors of an existing golden file (stdout or --out).
@@ -242,24 +263,17 @@ golden path inPath (fmt, out) = do
   m <- readModel path
   txt <- readFile inPath
   let result = do
-        (ops, notes) <- toNet (mGraph m)
+        (ref, okValue, about, notes) <- reference fmt m
         g <- either (\e -> Left (inPath ++ ": " ++ e)) Right (parseGolden txt)
-        let q = quantizeNet fmt ops
-            xs = [x | (x, _, _) <- gVectors g]
-        checkInputs fmt inPath q xs
-        Right (renderGolden fmt q xs, notes, q)
+        let xs = [x | (x, _, _) <- gVectors g]
+        checkInputs okValue inPath ref xs
+        Right (renderGoldenRef fmt ref xs, notes, about)
   case result of
     Left err -> hPutStrLn stderr (path ++ ": " ++ err) >> exitFailure
-    Right (text, notes, q) -> do
+    Right (text, notes, about) -> do
       mapM_ (hPutStrLn stderr . ("note: " ++)) notes
-      mapM_ (hPutStrLn stderr . describeOp) q
+      mapM_ (hPutStrLn stderr) about
       maybe (putStr text) (\o -> writeFile o text >> hPutStrLn stderr ("wrote " ++ o)) out
-  where
-    describeOp (QDense l) = "dense " ++ show (qIn l) ++ " -> " ++ show (qOut l) ++ " " ++ actName (qAct l)
-    describeOp (QConvOp c) = "conv " ++ show (qcK c) ++ "x" ++ show (qcK c) ++ (if qcP c > 0 then " pad " ++ show (qcP c) else "")
-                             ++ (if qcG c > 1 then " group " ++ show (qcG c) else "") ++ ", " ++ show (qcC c) ++ "x" ++ show (qcH c) ++ "x" ++ show (qcW c)
-                             ++ " -> " ++ show (qcO c) ++ " channels " ++ actName (qcAct c)
-    describeOp (QPool c h w k) = "maxpool " ++ show k ++ "x" ++ show k ++ " on " ++ show c ++ "x" ++ show h ++ "x" ++ show w
 
 inspect :: Model -> IO ()
 inspect m = do
@@ -312,7 +326,7 @@ cArgs opts (out, f, name, st) = case opts of
 genC :: FilePath -> (FilePath, Fmt, String, Bool) -> IO ()
 genC path (out, fmt, name, stream) = do
   m <- readModel path
-  case toNet (mGraph m) of
+  if hasGates (mGraph m) then genGatesC path (out, fmt, name, stream) m else case toNet (mGraph m) of
     Left err -> hPutStrLn stderr (path ++ ": " ++ err) >> exitFailure
     Right (ops, notes) -> do
       let q = quantizeNet fmt ops
@@ -329,3 +343,49 @@ genC path (out, fmt, name, stream) = do
                 ++ show statics ++ " bytes of static buffers, " ++ show io ++ " bytes for the caller's input"
                 ++ (if stream then " row" else "") ++ " and output")
       putStrLn ("wrote " ++ intercalate ", " [out </> f | (f, _) <- files])
+
+-- | A gate network in C ('Gen.GatesC').
+genGatesC :: FilePath -> (FilePath, Fmt, String, Bool) -> Model -> IO ()
+genGatesC path (out, fmt, name, stream) m = do
+  q <- readGates path fmt m
+  when stream $ hPutStrLn stderr (path ++ ": --stream is not there yet for gate networks") >> exitFailure
+  let files = renderGatesC name (takeFileName path) fmt q
+  createDirectoryIfMissing True out
+  forM_ files $ \(f, text) -> writeFile (out </> f) text
+  mapM_ putStrLn (describeGates fmt q)
+  putStrLn ("network hash 0x" ++ showHex (gateHash fmt q) "")
+  putStrLn ("wrote " ++ intercalate ", " [out </> f | (f, _) <- files])
+
+readGates :: FilePath -> Fmt -> Model -> IO QGateNet
+readGates path fmt m = case maybe (Right ()) Left (fmtProblem fmt) >> toGateNet (mGraph m) of
+  Left err -> hPutStrLn stderr (path ++ ": " ++ err) >> exitFailure
+  Right n -> pure (quantizeGates fmt n)
+
+-- | A gate network as a Clash design ('Gen.GatesClash').
+generateGates :: FilePath -> GenArgs -> Model -> IO ()
+generateGates path (GenArgs out o gold qnet blocksDir) m = do
+  let fmt = optsFmt o
+      die' e = hPutStrLn stderr (path ++ ": " ++ e) >> exitFailure
+  q <- readGates path fmt m
+  when (oTop o == TopNNCore || qnet || gold /= Nothing || oPe o /= Nothing || oInBeat o `notElem` [Nothing, Just 1]) $
+    die' "a gate network: --top nncore, --golden, --qnet, --pe and --in-beat are not there yet"
+  par <- case oSimd o of
+    Nothing -> pure (defaultPar q)
+    Just [s] -> pure s
+    Just _ -> die' "a gate network takes one --simd: bits per cycle of the linear layer"
+  let go = GateOpts (oModule o) (oSource o) par (oCycles o)
+      write g = createDirectoryIfMissing True out >> forM_ (renderGatesClash g fmt q) (\(f, text) -> writeFile (out </> f) text)
+  forM_ (gatesProblem go q) die'
+  write go
+  (lat, thr) <- case oCycles o of
+    Just c -> pure c
+    Nothing -> do
+      blocks <- maybe defaultBlocks (fmap BlocksDir . makeAbsolute) blocksDir
+      putStrLn ("measuring the cycle counts in simulation (" ++ describeBlocks blocks ++ ") ...")
+      hFlush stdout
+      measureNet blocks (oModule o) (renderGatesClash go fmt q) >>= either die' pure
+  write go {goCycles = Just (lat, thr)}
+  mapM_ putStrLn (describeGates fmt q)
+  putStrLn ("network hash 0x" ++ showHex (gateHash fmt q) "" ++ ", " ++ show par ++ " bits per cycle in the linear layer, 1 image / "
+            ++ show thr ++ " cycles, latency " ++ show lat ++ " cycles")
+  putStrLn ("wrote " ++ intercalate ", " [out </> f | (f, _) <- renderGatesClash go fmt q])

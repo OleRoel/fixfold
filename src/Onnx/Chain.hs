@@ -36,6 +36,8 @@ module Onnx.Chain
   , Op (..)
   , opOuts
   , toNet
+  , walk
+  , outOf
   , actName
   ) where
 

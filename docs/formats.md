@@ -191,3 +191,49 @@ offsets:
 - CYCLES counts from the cycle after START to the last output: the network's latency plus 3
   (`Blocks.Avalon.avalonOverhead`). The generated `NNCore.hs` states the value for its network,
   and a golden file written with it carries it (section 3).
+
+## 6. Gate networks
+
+A logic gate network computes with single bits: an 8-bit image becomes bit planes, convolutions made
+of two-input gates follow, and one linear layer adds the weights of the bits that are set. No
+multipliers. fixfold recognises such a model by the ONNX domain `fixfold.gates`; `check`, `golden`,
+`c` and `generate` take it like any other (`--stream`, `--top nncore`, `--qnet` and `--in-beat` are
+not there yet).
+
+**ONNX graph**, a chain:
+
+| Node | Meaning |
+|---|---|
+| `GreaterOrEqual` (pixels `[N, 1, H, W]`, thresholds `[P, 1, 1]`), `Cast` to float | plane p is `pixel >= threshold p`; pixels and thresholds 0..255 |
+| `fixfold.gates.LogicConv` (x, leaves, gates) | the gates (below) |
+| `MaxPool` q x q, stride q, optional, only after a LogicConv | OR |
+| `Flatten`, `Gemm` with transB = 1 | the linear layer |
+
+`LogicConv`, attributes `kernel_shape = [K, K]` (K odd, zero padding K div 2, stride 1) and `depth` d
+(1..6; the Clash target: 3): every output channel is one binary tree of gates.
+
+- `leaves`, int64 `[O, 2^d]`: leaf j of kernel o reads bit `channel * K * K + row * K + column` of the
+  patch.
+- `gates`, uint64 `[O, 2^d - 1]`: the gates level by level, the leaves' level first; gate i of a level
+  reads values 2i (a) and 2i + 1 (b) of the level before. Gate g (0..15) gives bit `2a + b` of g: 8 is
+  AND, 14 OR, 6 XOR, 12 a itself, 0 and 15 the constants.
+
+LogicConv is an ONNX function: the model carries its definition in standard operators, so ONNX
+Runtime runs it (slowly) without knowing fixfold. `scripts/gates_onnx.py` builds such models
+(`gate_model`); fixfold reads the node and its two tables, not the function's body.
+
+**Arithmetic.** Weights and biases are B-bit values with f fractional bits (section 1). An output is
+`sat_16(bias + sum of the weights whose bit is set)`, exact before the saturation, with f fractional
+bits. Reference: `Gen.Gates`. In a golden file the `in` values are the pixels.
+
+**Hash**, as section 2: the format, `0x8601`, H, W, P, thresholds; per convolution `0x8602`, C, H, W, O,
+K, d, q (1 without pooling), leaves, gates; `0x8603`, inputs, outputs, weights (`[o][i]`), biases.
+
+**C** (`Gen.GatesC`, `c/fixfold_gates.h`): every kernel is one expression of `& | ^ ~` on words that
+hold one bit per image. `NAME_forward_batch` computes 64 images at once with plain `uint64_t`, more
+with `-DFIXFOLD_GATES_BYTES=16`, `32` or `64` (GCC, Clang).
+
+**Clash** (`Gen.GatesClash`, `Blocks.Gates`): a stream of one pixel per cycle. `--simd S` is the number
+of bits per cycle in the linear layer (default: as many as it needs to keep up with the pixels).
+`NAME.linear.weights` has one ROM word per cycle: positions of the last image in raster order, S
+channels per word, output-major.

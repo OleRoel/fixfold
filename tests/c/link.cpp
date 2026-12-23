@@ -35,12 +35,16 @@ int main(int argc, char **argv)
     }
     static net_value x[NET_INPUTS];
     static int16_t y[NET_OUTPUTS];
-    const long vmax = (1L << (NET_BITS - 1)) - 1; // the inputs are NET_BITS wide
+#ifdef NET_INPUT_MAX // a gate network: pixels
+    const long vmax = NET_INPUT_MAX, vmin = 0;
+#else
+    const long vmax = (1L << (NET_BITS - 1)) - 1, vmin = -vmax - 1; // the inputs are NET_BITS wide
+#endif
     std::string key;
     while (f >> key && key != "in") std::getline(f, key);
     for (int i = 0; i < NET_INPUTS; i++) {
         int v;
-        if (!(f >> v) || v < -vmax - 1 || v > vmax) return malformed(argv[1]);
+        if (!(f >> v) || v < vmin || v > vmax) return malformed(argv[1]);
         x[i] = static_cast<net_value>(v);
     }
     if (!(f >> key) || key != "out") return malformed(argv[1]);

@@ -61,7 +61,11 @@ int main(int argc, char **argv)
     }
     static net_value x[NET_INPUTS];
     static int16_t y[NET_OUTPUTS];
-    const long vmax = (1L << (NET_BITS - 1)) - 1; /* the inputs are NET_BITS wide */
+#ifdef NET_INPUT_MAX /* a gate network: pixels */
+    const long vmax = NET_INPUT_MAX, vmin = 0;
+#else
+    const long vmax = (1L << (NET_BITS - 1)) - 1, vmin = -vmax - 1; /* the inputs are NET_BITS wide */
+#endif
     unsigned long hash = 0;
     int total = 0, exact = 0, argmax_ok = 0, first_bad = 0;
     char key[32];
@@ -72,7 +76,7 @@ int main(int argc, char **argv)
         } else if (!strcmp(key, "in")) {
             for (int i = 0; i < NET_INPUTS; i++) {
                 int v;
-                if (fscanf(f, "%d", &v) != 1 || v < -vmax - 1 || v > vmax) goto malformed;
+                if (fscanf(f, "%d", &v) != 1 || v < vmin || v > vmax) goto malformed;
                 x[i] = (net_value)v;
             }
             if (fscanf(f, "%31s", key) != 1 || strcmp(key, "out")) goto malformed;

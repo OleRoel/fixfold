@@ -40,6 +40,9 @@ module Gen.Quant
   , actIndex
   , netHash
   , netHashOps
+  , fmtWords
+  , fnv16
+  , satB
   ) where
 
 import Data.Bits (shiftL, shiftR, xor, (.&.))

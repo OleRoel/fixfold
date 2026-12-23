@@ -13,9 +13,14 @@ module Gen.Golden
   , Report (..)
   , checkGolden
   , renderGolden
+  , Ref (..)
+  , netRef
+  , checkGoldenRef
+  , renderGoldenRef
   ) where
 
 import qualified Data.Vector.Unboxed as U
+import Data.Word (Word32)
 import Numeric (readHex, showHex)
 import Text.Read (readMaybe)
 
@@ -64,7 +69,23 @@ data Report = Report
 -- | Run the quantized network on every golden input and compare. The golden
 -- file must use the network's format (the hash covers it).
 checkGolden :: Fmt -> [QOp] -> Golden -> Report
-checkGolden fmt layers g =
+checkGolden fmt = checkGoldenRef fmt . netRef fmt
+
+-- | What a golden file needs of a network: its hash, numbers of inputs and
+-- outputs, and the reference model.
+data Ref = Ref
+  { refHash :: Word32
+  , refIn   :: Int
+  , refOut  :: Int
+  , refRun  :: U.Vector Int -> U.Vector Int
+  }
+
+netRef :: Fmt -> [QOp] -> Ref
+netRef fmt ops =
+  Ref (netHashOps fmt ops) (case ops of o : _ -> qOpIn o; [] -> 0) (case reverse ops of o : _ -> qOpOut o; [] -> 0) (forwardNet fmt ops)
+
+checkGoldenRef :: Fmt -> Ref -> Golden -> Report
+checkGoldenRef fmt ref g =
   Report
     { rHashOk = gHash g == toInteger h && gFrac g == fmtFrac fmt && gBits g == fmtBits fmt
     , rWant = "0x" ++ showHex h ""
@@ -74,10 +95,10 @@ checkGolden fmt layers g =
     , rFirstBad = take 3 [(k, o, y) | (k, o, y) <- zip3 [1 ..] expected got, o /= y]
     }
   where
-    h = netHashOps fmt layers
+    h = refHash ref
     expected = [o | (_, o, _) <- gVectors g]
     argmaxes = [a | (_, _, a) <- gVectors g]
-    got = [U.toList (forwardNet fmt layers (U.fromList x)) | (x, _, _) <- gVectors g]
+    got = [U.toList (refRun ref (U.fromList x)) | (x, _, _) <- gVectors g]
 
 -- | First index of the maximum (as the hardware).
 argmax :: [Int] -> Int
@@ -88,7 +109,10 @@ argmax ys = negate (snd (maximum (zip ys [0 :: Int, -1 ..])))
 -- left at 0: the nn_core top level fills them in ('Gen.Clash'). A @bits@ line
 -- only for B /= 16, so 16-bit files stay as they were.
 renderGolden :: Fmt -> [QOp] -> [[Int]] -> String
-renderGolden fmt ops xs =
+renderGolden fmt = renderGoldenRef fmt . netRef fmt
+
+renderGoldenRef :: Fmt -> Ref -> [[Int]] -> String
+renderGoldenRef fmt ref xs =
   unlines $
     [ "# golden vectors of fixfold's reference model (raw " ++ fmtName fmt ++ " integers"
         ++ (if fmtBits fmt /= 16 then ", outputs 16 bit)" else ")")
@@ -96,9 +120,9 @@ renderGolden fmt ops xs =
     ]
       ++ ["bits " ++ show (fmtBits fmt) | fmtBits fmt /= 16]
       ++
-    [ "hash 0x" ++ showHex (netHashOps fmt ops) ""
-    , "inputs " ++ show (case ops of o : _ -> qOpIn o; [] -> 0)
-    , "outputs " ++ show (case reverse ops of o : _ -> qOpOut o; [] -> 0)
+    [ "hash 0x" ++ showHex (refHash ref) ""
+    , "inputs " ++ show (refIn ref)
+    , "outputs " ++ show (refOut ref)
     , "lanes 0"
     , "cycles 0"
     , "vectors " ++ show (length xs)
@@ -106,5 +130,5 @@ renderGolden fmt ops xs =
       ++ concat
         [ ["in " ++ unwords (map show x), "out " ++ unwords (map show y) ++ " argmax " ++ show (argmax y)]
         | x <- xs
-        , let y = U.toList (forwardNet fmt ops (U.fromList x))
+        , let y = U.toList (refRun ref (U.fromList x))
         ]

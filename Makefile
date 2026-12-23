@@ -52,7 +52,7 @@ CLASH_EXTS = BinaryLiterals ConstraintKinds DataKinds DeriveAnyClass DeriveGener
              TemplateHaskell TupleSections TypeApplications TypeFamilies TypeOperators
 GHC_CLASH = cd clash && cabal exec -v0 -- ghc -O1 -Wall $(addprefix -X,$(CLASH_EXTS))
 
-.PHONY: help build test example-vhdl generate gen-vhdl golden golden-avalon colour-test group-test wide-test c-test c-avr-test c-install-test uno-camera uno-camera-test pi-webcam pi-webcam-test check-core check-model ref-check ref-check-bits bits-test inspect inspect-all clean
+.PHONY: help build test example-vhdl generate gen-vhdl golden golden-avalon colour-test group-test wide-test gates-test c-test c-avr-test c-install-test uno-camera uno-camera-test pi-webcam pi-webcam-test check-core check-model ref-check ref-check-bits bits-test inspect inspect-all clean
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | sort | awk 'BEGIN {FS = ":.*?## "}; {printf "\033[36m%-30s\033[0m %s\n", $$1, $$2}'
@@ -276,6 +276,23 @@ c-test: build ref-check ref-check-bits ## Generated C (fixfold c) against golden
 	  RUN="$(RUN)" CC="$(CC)" CXX="$(if $(CXX_FOUND),$(CXX))" CROSS_CC="$(CROSS_CC)" QEMU="$(QEMU)" tests/c/run.sh $$n $$m $$g $(C_DIR) $$a || fail=1; \
 	done; \
 	if [ $$fail = 0 ]; then echo "c-test: PASS"; else echo "c-test: FAIL"; exit 1; fi
+
+# Logic gate networks (docs/formats.md, section 6): random models with every gate type, name:frac:simd
+# (--simd of the simulated design, - = default)
+GATES_DIR = build/gates-test
+GATES_RUNS = g1:7:- g1:7:16 g2:5:1 g3:2:8
+
+gates-test: build ## Logic gate networks: reference model vs ONNX Runtime, generated C and the simulated design against golden files
+	$(PY) scripts/gates_onnx.py models $(GATES_DIR)
+	@for r in $(GATES_RUNS); do \
+	  m=$${r%%:*}; r=$${r#*:}; f=$${r%%:*}; s=$${r#*:}; d=$(GATES_DIR); a=$$([ "$$s" = - ] || echo "--simd $$s"); \
+	  $(RUN) golden $$d/$$m.onnx $$d/inputs_$$m.txt --bits 8 --frac $$f --out $$d/golden_$$m.txt 2>/dev/null || exit 1; \
+	  $(PY) scripts/gates_onnx.py check $$d/$$m.onnx $$d/golden_$$m.txt || exit 1; \
+	  RUN="$(RUN)" CC="$(CC)" CXX="$(if $(CXX_FOUND),$(CXX))" CROSS_CC="$(CROSS_CC)" QEMU="$(QEMU)" tests/c/run.sh $$m $$d/$$m.onnx $$d/golden_$$m.txt $$d/c || exit 1; \
+	  if $(MAKE) -s --no-print-directory golden ONNX=$$d/$$m.onnx GOLDEN=$$d/golden_$$m.txt GEN_DIR=build/gen-gates GEN_ARGS="--bits 8 --frac $$f $$a" > $$d/log-$$m-$$s.txt 2>&1; \
+	  then grep -E '^(no stalls|random stalls|cycle counts)' $$d/log-$$m-$$s.txt | sed "s/^/$$m $$a  /"; \
+	  else tail -20 $$d/log-$$m-$$s.txt; echo "FAIL ($$d/log-$$m-$$s.txt)"; exit 1; fi; \
+	done; echo "gates-test: PASS"
 
 # The generated C on an AVR (tests/c/avr): avr-gcc and libsimavr in a container (AVR_IMAGE, built
 # from tests/c/avr/Containerfile on first use), 16 MHz, Timer1 cycle counts. Models that fit the

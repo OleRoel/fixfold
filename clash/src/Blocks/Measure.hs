@@ -17,7 +17,7 @@ module Blocks.Measure
   , coreCyclesReport
   ) where
 
-import Clash.Prelude (BitVector, Bit, HiddenClockResetEnable, KnownNat, Signal, Signed, Vec)
+import Clash.Prelude (BitVector, Bit, HiddenClockResetEnable, KnownNat, NFDataX, Signal, Vec)
 import qualified Clash.Prelude as C
 import Data.List (findIndices)
 
@@ -36,8 +36,8 @@ import Blocks.Stream (Block)
 -- Throughput: the largest gap between the last output beats of consecutive
 -- vectors. 'Nothing' if the block gives fewer than three vectors.
 netCycles
-  :: forall bi pin pe. (KnownNat bi, KnownNat pin, KnownNat pe)
-  => (HiddenClockResetEnable Dom100 => Block Dom100 (Vec pin (Signed bi)) (Vec pe Value))
+  :: forall a pin pe. (NFDataX a, Num a, KnownNat pin, KnownNat pe)
+  => (HiddenClockResetEnable Dom100 => Block Dom100 (Vec pin a) (Vec pe Value))
   -> Int -> Int -> Maybe (Int, Int)
 netCycles blk inBeats outBeats = case ks of
   -- the source's first beat is on the bus in cycle 2 (after reset) and taken at once
@@ -52,8 +52,8 @@ netCycles blk inBeats outBeats = case ks of
 
 -- | 'netCycles' as the line @fixfold generate@ reads: @latency L throughput T@.
 netCyclesReport
-  :: forall bi pin pe. (KnownNat bi, KnownNat pin, KnownNat pe)
-  => (HiddenClockResetEnable Dom100 => Block Dom100 (Vec pin (Signed bi)) (Vec pe Value))
+  :: forall a pin pe. (NFDataX a, Num a, KnownNat pin, KnownNat pe)
+  => (HiddenClockResetEnable Dom100 => Block Dom100 (Vec pin a) (Vec pe Value))
   -> Int -> Int -> String
 netCyclesReport blk inBeats outBeats = case netCycles blk inBeats outBeats of
   Just (l, t) -> "latency " ++ show l ++ " throughput " ++ show t

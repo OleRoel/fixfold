@@ -1,5 +1,11 @@
 # Changelog of fixfold-blocks
 
+## Unreleased
+
+- `Blocks.Gates`: logic gate networks: bit planes (`planes`), trees of two-input gates (`kernels`), and
+  a linear layer on bits without multipliers (`bitLinear`).
+- `Blocks.Measure`: networks with inputs of any numeric type, not only `Signed`.
+
 ## 0.1.6.0 (2026-12-19)
 
 - `Blocks.Avalon`: INPUT_PACKED4 (0x3800), four inputs of 8 bits per bus word, for networks with

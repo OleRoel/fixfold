@@ -72,8 +72,8 @@ chunks n xs = take n xs : chunks n (drop n xs)
 -- | Run the network on the vectors: the output values per vector, and the
 -- cycle of the last output beat of every vector.
 simulate
-  :: forall bi pin pe. (KnownNat bi, KnownNat pin, KnownNat pe)
-  => (C.HiddenClockResetEnable Dom100 => Block Dom100 (Vec pin (C.Signed bi)) (Vec pe Value))
+  :: forall a pin pe. (C.NFDataX a, Num a, KnownNat pin, KnownNat pe)
+  => (C.HiddenClockResetEnable Dom100 => Block Dom100 (Vec pin a) (Vec pe Value))
   -> Int -> [Bool] -> [Bool] -> [[Int]] -> ([[Int]], [Int])
 simulate blk nOut idle ready xs = (outputs, lastBeats)
   where
