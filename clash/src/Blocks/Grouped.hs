@@ -2,6 +2,7 @@
 -- SPDX-License-Identifier: Apache-2.0 WITH AdditionRef-fixfold-output-exception
 {-# LANGUAGE AllowAmbiguousTypes #-}
 {-# LANGUAGE NoImplicitPrelude #-}
+{-# OPTIONS_GHC -fconstraint-solver-iterations=20 #-}
 {-# OPTIONS_GHC -fplugin GHC.TypeLits.Normalise #-}
 {-# OPTIONS_GHC -fplugin GHC.TypeLits.KnownNat.Solver #-}
 {-# OPTIONS_GHC -fplugin GHC.TypeLits.Extra.Solver #-}
@@ -54,7 +55,7 @@ module Blocks.Grouped (grouped, groupedB, groupedFixed, groupedFixedB, Pow2, pow
 
 import Clash.Prelude
 
-import Blocks.Fixed (Acc, Value, addProd, biasAcc, mulProd, rescale)
+import Blocks.Fixed (AccOf, Value, addProd, biasAcc, mulProd, rescale)
 import Blocks.Rom (Rom)
 import Blocks.Stream (Block)
 import qualified Prelude as P
@@ -73,8 +74,8 @@ data St bi bo n nf pe t s d = St
     -- ^ read issued last cycle: the selected inputs per output, first and last read of the group
   , sMul  :: Maybe (Vec pe (Vec s (Signed (bi + bi))), Maybe (Vec pe (Signed bi)), Bool)
   , sProd :: Maybe (Vec pe (Signed (bi + bi + s - 1)), Maybe (Vec pe (Signed bi)), Bool)
-  , sAcc  :: Vec pe Acc
-  , sFin  :: Maybe (Vec pe Acc)
+  , sAcc  :: Vec pe (AccOf bi (t * s))
+  , sFin  :: Maybe (Vec pe (AccOf bi (t * s)))
   , sQ    :: Vec d (Vec pe (Signed bo))     -- ^ output queue, head first
   , sQn   :: Index (d + 1)
   }
@@ -303,8 +304,8 @@ data StF bi bo n nf pe t s d = StF
   , fInfl :: Index (d + 1)                 -- ^ groups started and not yet taken
   , fSum  :: Maybe (Vec pe (Signed (bi + bi + s - 1)), Bool, Bool)
     -- ^ last cycle's read: the sums over s per output, first and last read of the group
-  , fAcc  :: Vec pe Acc
-  , fFin  :: Maybe (Vec pe Acc)
+  , fAcc  :: Vec pe (AccOf bi (t * s))
+  , fFin  :: Maybe (Vec pe (AccOf bi (t * s)))
   , fQ    :: Vec d (Vec pe (Signed bo))     -- ^ output queue, head first
   , fQn   :: Index (d + 1)
   }

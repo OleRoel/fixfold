@@ -25,8 +25,8 @@ others).
 **A dense layer or a convolution**, per output:
 
 ```
-acc    = (bias << f) + sum_i x[i] * w[i]     exact (hardware: 48 bit, enough for 65,536
-                                             inputs per output; C: int64)
+acc    = (bias << f) + sum_i x[i] * w[i]     exact (hardware: as wide as the layer
+                                             needs; C: int64)
 result = sat_B(acc >> f)                     arithmetic shift: rounds towards minus infinity
 result = activation(result)
 ```

@@ -93,7 +93,7 @@ refDot :: Int -> Int -> [Int] -> [Int] -> Int
 refDot f b ws xs = sat16 (((b `shiftL` f) + sum (zipWith (*) ws xs)) `shiftR` f)
 
 dot :: Value -> [Value] -> [Value] -> Value
-dot b ws xs = rescale @8 (foldl (\a (w, x) -> mulAcc a x w) (biasAcc @8 b) (zip ws xs))
+dot b ws xs = rescale @8 (foldl (\a (w, x) -> mulAcc a x w) (biasAcc @8 b) (zip ws xs) :: Acc)
 
 edges :: [Int]
 edges = [-32768, -32767, -257, -256, -255, -9, -8, -7, -1, 0, 1, 7, 8, 255, 256, 32766, 32767]
@@ -123,7 +123,7 @@ fixedChecks =
   [ ("relu", and [toI (relu (v x)) == max 0 x | x <- edges])
   , ("leakyRelu 3 (floor)", and [toI (leakyRelu @3 (v x)) == (if x < 0 then x `shiftR` 3 else x) | x <- edges])
   , ("rescale 8 saturates and floors",
-      and [toI (rescale @8 (fromIntegral a)) == sat16 (a `shiftR` 8)
+      and [toI (rescale @8 (fromIntegral a :: Acc)) == sat16 (a `shiftR` 8)
           | a <- [minBound', -8388609, -8388608, -257, -256, -1, 0, 255, 256, 8388607, 8388608, maxBound']])
   , ("dense dot products (bias, sums, saturation)",
       and [ toI (dot (v b) (map v ws) (map v xs)) == refDot 8 b ws xs
@@ -224,6 +224,18 @@ denseChecksWith shifts seed =
     lastBeats = [k | (k, j) <- zip (findIndices isTransfer t0) [1 :: Int ..], j `mod` natToNum @nf == 0]
     isTransfer (d, r) = r && maybe False (const True) d
     gaps = zipWith (-) (drop 1 lastBeats) lastBeats
+
+-- | The accumulator's width ('AccOf') at its limit: 8 bits, f = 8, every input and weight
+-- -128 with the largest bias, and inputs -128, weights 127 with the smallest.
+accChecks :: [Check]
+accChecks =
+  [ (printf "denseB 8 bit, f 8, 6 inputs: weights %d, bias %d at the accumulator's limit" w b, out w b == [refDot 8 b (replicate 6 w) (replicate 6 (-128))])
+  | (w, b) <- [(-128, 127), (127, -128)] ]
+  where
+    out :: Int -> Int -> [Int]
+    out w b = map (fromIntegral :: Value -> Int) (concatMap C.toList (transferred (runBlock @Dom100 (blk w b) [False] [True] 60 beats)))
+    blk w b = denseB @8 @8 @16 @2 @1 @3 @1 @1 (listRom (replicate 2 (C.repeat (fromIntegral w)))) (listRom [C.repeat (fromIntegral b)])
+    beats = replicate 2 (C.repeat (-128)) :: [Vec 3 (Signed 8)]
 
 -- | 'shift2' in 8 bits (codes of 4 bits): every pair of codes whose weight fits 8 bits,
 -- times every input, against the product.
@@ -624,6 +636,7 @@ main = do
           ++ denseChecks @1 @2 @3 @3 @2 7   -- SIMD 3, whole input in one beat
           ++ denseChecks @4 @1 @8 @2 @2 12  -- SIMD 8: 32 -> 4, saturating
           ++ shift2Checks
+          ++ accChecks
           ++ denseShiftChecks @6 @1 @1 @4 @1 21  -- one product per cycle
           ++ denseShiftChecks @3 @2 @2 @2 @4 22
           ++ denseShiftChecks @1 @2 @3 @3 @2 23

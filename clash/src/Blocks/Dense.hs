@@ -3,6 +3,7 @@
 {-# LANGUAGE AllowAmbiguousTypes #-}
 {-# LANGUAGE MultiWayIf #-}
 {-# LANGUAGE NoImplicitPrelude #-}
+{-# OPTIONS_GHC -fconstraint-solver-iterations=20 #-}
 {-# OPTIONS_GHC -fplugin GHC.TypeLits.Normalise #-}
 {-# OPTIONS_GHC -fplugin GHC.TypeLits.KnownNat.Solver #-}
 {-# OPTIONS_GHC -fplugin GHC.TypeLits.Extra.Solver #-}
@@ -40,7 +41,7 @@
 -- for one read per cycle when downstream is always ready.
 --
 -- Pipeline of one MAC, one register between stages (so the multipliers, the
--- sum over a slice, the 48-bit adder and the saturation each get a cycle):
+-- sum over a slice, the accumulator ('AccOf') and the saturation each get a cycle):
 --
 -- > t    read address (weight ROM, input RAM, bias ROM)
 -- > t+1  data arrives: products x * w (bi x bi bits)  -> sMul   (only for s > 1)
@@ -70,7 +71,7 @@ module Blocks.Dense (dense, denseB, denseShiftB, stages, Depth) where
 import Clash.Prelude
 import Data.Maybe (isJust)
 
-import Blocks.Fixed (Acc, Value, addProd, biasAcc, mulProd, rescale, shift2, sumShift2)
+import Blocks.Fixed (AccOf, Value, addProd, biasAcc, mulProd, rescale, shift2, sumShift2)
 import Blocks.Rom (Rom)
 import Blocks.Stream (Block)
 
@@ -95,8 +96,8 @@ data St pr bi bo ni q s nf pe d = St
   , sProd  :: Maybe (Vec pe (Signed (bi + bi + s - 1)), Maybe (Vec pe (Signed bi)), Bool)
     -- ^ per neuron the sum of the slice's s products (2 bi - 1 + s bits: no overflow);
     -- the biases on the group's first input; last input?
-  , sAcc   :: Vec pe Acc
-  , sFin   :: Maybe (Vec pe Acc)     -- ^ finished accumulators of the group, rescaled next
+  , sAcc   :: Vec pe (AccOf bi (ni * q * s))
+  , sFin   :: Maybe (Vec pe (AccOf bi (ni * q * s)))     -- ^ finished accumulators of the group, rescaled next
   , sQ     :: Vec d (Vec pe (Signed bo)) -- ^ output queue (d = Depth ni q entries), head first
   , sQn    :: Index (d + 1)          -- ^ beats in the queue
   }

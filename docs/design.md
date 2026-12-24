@@ -78,7 +78,7 @@ area:
   the first group runs right behind the input.
 - Per group, the layer reads S inputs per cycle and multiplies them with P × S weights from its
   ROM. The pipeline has separate stages for the products, their sum (when S > 1), the
-  accumulation (48 bit, exact) and rescale / saturate.
+  accumulation (exact: 2 B + ceil (log2 (inputs + 2)) bits, `Blocks.Fixed.AccOf`) and rescale / saturate.
 - Groups run back to back: the next group reads in the cycle after the previous group's last
   read, and finished beats wait in a short output queue sized so that a stalled consumer never
   overflows it.

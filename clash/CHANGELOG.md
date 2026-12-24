@@ -9,6 +9,9 @@
   (FEATURES bit 1).
 - `Blocks.Dense.denseShiftB`: the dense layer for weights that are sums of at most two terms 0 or +-2^j,
   given as shift codes (`Blocks.Fixed.shift2`, `sumShift2`): no multipliers, the schedule of `denseB`.
+- `Blocks.Dense`, `Blocks.Grouped`: accumulators as wide as the layer needs (`Blocks.Fixed.AccOf`) instead
+  of 48 bits; the outputs are unchanged. `saturate`, `rescale`, `biasAcc`, `addProd` and `mulAcc` take any
+  accumulator width.
 - `Blocks.Measure`: networks with inputs of any numeric type, not only `Signed`.
 
 ## 0.1.6.0 (2026-12-19)

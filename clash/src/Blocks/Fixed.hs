@@ -9,7 +9,7 @@
 -- | Fixed-point arithmetic, bit-exact with the reference model
 -- ('Gen.Quant.forwardNet') and the C target (docs/formats.md, section 1):
 --
--- > acc    = (bias << f) + sum_i x[i] * w[o][i]      (exact, 48 bit)
+-- > acc    = (bias << f) + sum_i x[i] * w[o][i]      (exact: 'AccOf')
 -- > result = saturateB (acc >> f)                    (arithmetic shift = floor)
 -- > result = activation result
 --
@@ -18,6 +18,7 @@
 module Blocks.Fixed
   ( Value
   , Acc
+  , AccOf
   , Prod
   , saturate
   , rescale
@@ -39,20 +40,28 @@ type Value = Signed 16
 -- 2^16 products of two 16-bit values (inputs per output).
 type Acc = Signed 48
 
--- | Clamp to the range of @Signed b@.
-saturate :: forall b. KnownNat b => Acc -> Signed b
+-- | The accumulator of a layer with bi-bit values and n products per output, wide enough
+-- for every input: the bias shifted by f <= bi is at most twice the largest product
+-- (2^(2 bi - 2)), so the sum stays below (n + 2) times that.
+type AccOf bi n = Signed (bi + bi + CLog 2 (n + 2))
+
+-- | Clamp to the range of @Signed b@ (b may be wider than the accumulator).
+saturate :: forall b m. (KnownNat b, KnownNat m) => Signed m -> Signed b
 saturate a
-  | a > resize (maxBound :: Signed b) = maxBound
-  | a < resize (minBound :: Signed b) = minBound
+  | wide a > wide (maxBound :: Signed b) = maxBound
+  | wide a < wide (minBound :: Signed b) = minBound
   | otherwise = resize a
+  where
+    wide :: forall k. KnownNat k => Signed k -> Signed (m + b)
+    wide = resize
 
 -- | Accumulator (2f fractional bits) back to a value (f fractional bits):
 -- shift right by f, rounding down, then saturate to b bits.
-rescale :: forall f b. (KnownNat f, KnownNat b) => Acc -> Signed b
+rescale :: forall f b m. (KnownNat f, KnownNat b, KnownNat m) => Signed m -> Signed b
 rescale a = saturate (a `shiftR` natToNum @f)
 
 -- | A bias as the accumulator's start value (shifted to 2f fractional bits).
-biasAcc :: forall f b. (KnownNat f, KnownNat b) => Signed b -> Acc
+biasAcc :: forall f b m. (KnownNat f, KnownNat b, KnownNat m) => Signed b -> Signed m
 biasAcc b = resize b `shiftL` natToNum @f
 
 -- | A full-precision product of two 16-bit values (2f fractional bits).
@@ -62,8 +71,8 @@ type Prod = Signed 32
 mulProd :: (KnownNat b) => Signed b -> Signed b -> Signed (b + b)
 mulProd = mul
 
--- | Add a product, or a sum of products (any width up to 48 bits).
-addProd :: KnownNat m => Acc -> Signed m -> Acc
+-- | Add a product, or a sum of products (no wider than the accumulator).
+addProd :: (KnownNat a, KnownNat m) => Signed a -> Signed m -> Signed a
 addProd acc p = acc + resize p
 
 -- | The product of an input and a weight t1 + t2, each term 0 or +-2^j: the sum of
@@ -95,5 +104,5 @@ sumShift2 :: forall s bi. (KnownNat s, KnownNat bi, 1 <= s, 1 <= bi) => Vec s (S
 sumShift2 ps = sum (map (resize . fst) ps) + sum (map (\p -> if snd p then 1 else 0) ps)
 
 -- | Add one product to the accumulator ('addProd' after 'mulProd').
-mulAcc :: KnownNat b => Acc -> Signed b -> Signed b -> Acc
+mulAcc :: (KnownNat a, KnownNat b) => Signed a -> Signed b -> Signed b -> Signed a
 mulAcc acc x w = addProd acc (mulProd x w)
