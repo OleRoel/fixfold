@@ -50,7 +50,7 @@ usage =
     [ "usage: fixfold inspect MODEL.onnx"
     , "       fixfold check MODEL.onnx GOLDEN.txt [--frac F] [--bits B]"
     , "       fixfold golden MODEL.onnx INPUTS.txt [--frac F] [--bits B] [--out FILE]"
-    , "       fixfold generate MODEL.onnx [--out DIR] [--frac F] [--in-beat N] [--pe P1,P2,..] [--simd S1,S2,..] [--name MODULE] [--top net|nncore] [--golden FILE] [--qnet] [--cycles L,T[,C]] [--blocks DIR]"
+    , "       fixfold generate MODEL.onnx [--out DIR] [--frac F] [--in-beat N] [--pe P1,P2,..] [--simd S1,S2,..] [--shift-add [N]] [--name MODULE] [--top net|nncore] [--golden FILE] [--qnet] [--cycles L,T[,C]] [--blocks DIR]"
     , "       fixfold c MODEL.onnx [--out DIR] [--frac F] [--bits B] [--name NAME] [--stream]"
     , ""
     , "check, golden, c, generate: --frac 8, --bits 16: values of B bits with F fractional bits, Q(B-F).F; the"
@@ -63,6 +63,9 @@ usage =
     , "          followed by 2x2 max pooling, on an image whose width they divide),"
     , "          --pe nOut of every layer (neurons computed in parallel),"
     , "          --simd 1 for every layer (inputs per cycle; must divide the layer's input beat width), --name Net,"
+    , "          --shift-add [N]: shifts and adders instead of multipliers, for networks whose weights are all"
+    , "          0, +-2^j or a sum of two such terms; layers with at most N weight words (default 4) have"
+    , "          them as constants in the logic, the others in ROMs,"
     , "          --top net (stream top level only) or nncore (also NNCore.hs: the network behind an"
     , "          Avalon-MM register map, entity nn_core; docs/formats.md, section 5),"
     , "          --golden FILE (with --top nncore: copy a golden file to DIR/golden.txt with the core's"
@@ -89,7 +92,7 @@ main = do
     "check" : path : gold : opts -> either die' (check path gold . fst) (goldArgs opts (q16 8, Nothing))
     "golden" : path : inputs : opts -> either die' (golden path inputs) (goldArgs opts (q16 8, Nothing))
     "c" : path : opts -> either die' (genC path) (cArgs opts ("build/c", q16 8, "net", False))
-    "generate" : path : opts -> either die' (generate path) (genArgs opts (GenArgs "build/gen" (Opts 8 Nothing Nothing Nothing "Net" TopNet path Nothing Nothing 16) Nothing False Nothing))
+    "generate" : path : opts -> either die' (generate path) (genArgs opts (GenArgs "build/gen" (Opts 8 Nothing Nothing Nothing "Net" TopNet path Nothing Nothing 16 Nothing) Nothing False Nothing))
     _ -> die' usage
   where
     die' msg = hPutStrLn stderr msg >> exitFailure
@@ -107,6 +110,8 @@ genArgs args ga@(GenArgs out o gold qn bl) = case args of
   "--in-beat" : v : rest -> num v >>= \n -> next rest o {oInBeat = Just n}
   "--pe" : v : rest -> mapM num (splitOn ',' v) >>= \ps -> next rest o {oPe = Just ps}
   "--simd" : v : rest -> mapM num (splitOn ',' v) >>= \ss -> next rest o {oSimd = Just ss}
+  "--shift-add" : v : rest | Just n <- readMaybe v -> next rest o {oShift = Just (max 0 n)}
+  "--shift-add" : rest -> next rest o {oShift = Just 4}
   "--top" : "net" : rest -> next rest o {oTop = TopNet}
   "--top" : "nncore" : rest -> next rest o {oTop = TopNNCore}
   "--top" : v : _ -> Left ("--top must be net or nncore, not " ++ show v)
@@ -136,6 +141,7 @@ generate path ga@(GenArgs out o0 gold qnet blocksDir) = do
         maybe (Right ()) Left (fmtProblem (optsFmt o0))
         let q = quantizeNet (optsFmt o0) ops
         sts <- plan o0 q
+        maybe (Right ()) Left (shiftProblem o0 sts)
         when (goldTxt /= Nothing && oTop o0 /= TopNNCore) $ Left "--golden needs --top nncore"
         let nIn = case q of op : _ -> qOpIn op; [] -> 0
         when (oTop o0 == TopNNCore && nIn > 1024) $

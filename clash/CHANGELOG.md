@@ -7,6 +7,8 @@
 - `Blocks.Wide.padWide`: zero padding on a stream of several pixels per beat.
 - `Blocks.Avalon.nnCoreAvalonPixels`: the register map for networks whose inputs are pixels, 0..255
   (FEATURES bit 1).
+- `Blocks.Dense.denseShiftB`: the dense layer for weights that are sums of at most two terms 0 or +-2^j,
+  given as shift codes (`Blocks.Fixed.shift2`, `sumShift2`): no multipliers, the schedule of `denseB`.
 - `Blocks.Measure`: networks with inputs of any numeric type, not only `Signed`.
 
 ## 0.1.6.0 (2026-12-19)

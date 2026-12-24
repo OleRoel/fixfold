@@ -61,12 +61,16 @@
 -- holds @W[g*pe + k][c*s + j]@ for k = 0 .. pe-1, j = 0 .. s-1 (k-major).
 -- Bias ROM: nf words, word g holds
 -- @b[g*pe + k]@. Arithmetic as 'Blocks.Fixed' (docs/formats.md).
-module Blocks.Dense (dense, denseB, stages, Depth) where
+--
+-- Weights that are 0, +-2^j or the sum of two such terms: 'denseShiftB', with the
+-- weights as shift codes ('Blocks.Fixed.shift2'); shifts and adders instead of
+-- multipliers, otherwise the same schedule, layouts and outputs.
+module Blocks.Dense (dense, denseB, denseShiftB, stages, Depth) where
 
 import Clash.Prelude
 import Data.Maybe (isJust)
 
-import Blocks.Fixed (Acc, Value, addProd, biasAcc, mulProd, rescale)
+import Blocks.Fixed (Acc, Value, addProd, biasAcc, mulProd, rescale, shift2, sumShift2)
 import Blocks.Rom (Rom)
 import Blocks.Stream (Block)
 
@@ -74,7 +78,7 @@ import Blocks.Stream (Block)
 -- per group being nIn / s = ni * q.
 type Depth ni q = 1 + Div (4 + ni * q) (ni * q)
 
-data St bi bo ni q s nf pe d = St
+data St pr bi bo ni q s nf pe d = St
   { sFull  :: Vec 2 Bool             -- ^ input bank holds a whole vector not yet computed
   , sWb    :: Index 2                -- ^ bank being loaded
   , sLd    :: Index ni               -- ^ next input beat to store there
@@ -86,7 +90,7 @@ data St bi bo ni q s nf pe d = St
   , sInfl  :: Index (d + 1)          -- ^ groups started and not yet taken
   , sPend  :: Maybe (Index q, Bool, Bool)
     -- ^ read issued last cycle, its data arrives now: slice, first and last of the group
-  , sMul   :: Maybe (Vec pe (Vec s (Signed (bi + bi))), Maybe (Vec pe (Signed bi)), Bool)
+  , sMul   :: Maybe (Vec pe (Vec s pr), Maybe (Vec pe (Signed bi)), Bool)
     -- ^ (s > 1) the slice's products per neuron; biases on the first input; last input?
   , sProd  :: Maybe (Vec pe (Signed (bi + bi + s - 1)), Maybe (Vec pe (Signed bi)), Bool)
     -- ^ per neuron the sum of the slice's s products (2 bi - 1 + s bits: no overflow);
@@ -120,14 +124,47 @@ denseB
   => Rom dom (ni * q * nf) (Vec (pe * s) (Signed bi)) -- ^ weights
   -> Rom dom nf (Vec pe (Signed bi))                  -- ^ biases
   -> Block dom (Vec (q * s) (Signed bi)) (Vec pe (Signed bo))
-denseB wRom bRom (inp, rdy) = (out, rdyUp)
+denseB = denseWith @f mulProd (sum . map resize)
+
+-- | 'denseB' for weights that are 0, +-2^j or a sum of two such terms, given as
+-- pairs of shift codes of c bits ('Blocks.Fixed.shift2'; c = 4 reaches 2^6 and
+-- -2^7, all of an 8-bit weight's powers) in the layout of the weight ROM. The same
+-- outputs and the same cycles as 'denseB' with the weights themselves.
+--
+-- With few weight words the codes are best constants ('Blocks.Rom.vecRom'): the
+-- shifts are then wiring, or a small multiplexer over the words.
+denseShiftB
+  :: forall c f bi bo ni q s nf pe dom.
+     ( HiddenClockResetEnable dom
+     , KnownNat c, KnownNat f, KnownNat bi, KnownNat bo, KnownNat ni, KnownNat q, KnownNat s, KnownNat nf, KnownNat pe
+     , 1 <= c, 1 <= bi, 1 <= bo, 1 <= ni, 1 <= q, 1 <= s, 1 <= nf, 1 <= pe
+     , KnownNat (Depth ni q), 1 <= Depth ni q )
+  => Rom dom (ni * q * nf) (Vec (pe * s) (Signed (c + c))) -- ^ weights: pairs of shift codes
+  -> Rom dom nf (Vec pe (Signed bi))                       -- ^ biases
+  -> Block dom (Vec (q * s) (Signed bi)) (Vec pe (Signed bo))
+denseShiftB = denseWith @f (shift2 @c) sumShift2
+
+-- | The layer with any kind of weight @w@: its product with an input (@pr@,
+-- registered when s > 1) and the sum of a slice's s products.
+denseWith
+  :: forall f bi bo ni q s nf pe w pr dom.
+     ( HiddenClockResetEnable dom, NFDataX pr
+     , KnownNat f, KnownNat bi, KnownNat bo, KnownNat ni, KnownNat q, KnownNat s, KnownNat nf, KnownNat pe
+     , 1 <= bi, 1 <= bo, 1 <= ni, 1 <= q, 1 <= s, 1 <= nf, 1 <= pe
+     , KnownNat (Depth ni q), 1 <= Depth ni q )
+  => (Signed bi -> w -> pr)
+  -> (Vec s pr -> Signed (bi + bi + s - 1))
+  -> Rom dom (ni * q * nf) (Vec (pe * s) w)
+  -> Rom dom nf (Vec pe (Signed bi))
+  -> Block dom (Vec (q * s) (Signed bi)) (Vec pe (Signed bo))
+denseWith product' sum' wRom bRom (inp, rdy) = (out, rdyUp)
   where
     (out, rdyUp, wr, wA, bA, xA) = unbundle (mealy step s0 (bundle (inp, rdy, xWord, wRd, bRd)))
     xWord = blockRam (replicate (SNat @(2 * ni)) (repeat 0)) xA wr
     wRd = wRom wA
     bRd = bRom bA
 
-    s0 :: St bi bo ni q s nf pe (Depth ni q)
+    s0 :: St pr bi bo ni q s nf pe (Depth ni q)
     s0 = St (repeat False) 0 0 0 0 0 0 0 0 Nothing Nothing Nothing (repeat 0) Nothing (repeat (repeat 0)) 0
 
     depth = natToNum @(Depth ni q) :: Index (Depth ni q + 1)
@@ -160,11 +197,11 @@ denseB wRom bRom (inp, rdy) = (out, rdyUp)
           Nothing -> Nothing
           Just (lane, firstG, lastG) ->
             let xs = unconcat (SNat @s) xw !! lane
-             in Just (map (zipWith mulProd xs) (unconcat (SNat @s) ws), if firstG then Just bs else Nothing, lastG)
+             in Just (map (zipWith product' xs) (unconcat (SNat @s) ws), if firstG then Just bs else Nothing, lastG)
 
         -- t+2: sum over the slice (s = 1: straight from the products, no register)
         sumIn = if natToNum @s == (1 :: Integer) then mul' else sMul s
-        prod' = (\(ps, b, l) -> (map (sum . map resize) ps :: Vec pe (Signed (bi + bi + s - 1)), b, l)) <$> sumIn
+        prod' = (\(ps, b, l) -> (map sum' ps :: Vec pe (Signed (bi + bi + s - 1)), b, l)) <$> sumIn
 
         -- t+3: accumulate; after the group's last input the result goes to sFin
         (acc', fin') = case sProd s of

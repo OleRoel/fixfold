@@ -13,7 +13,7 @@
 -- the same integer formulas.
 module Main (main) where
 
-import Clash.Prelude (KnownNat, Vec, natToNum, type (*), type (+), type (<=))
+import Clash.Prelude (KnownNat, Signed, Vec (..), bitCoerce, natToNum, resize, type (*), type (+), type (<=))
 import qualified Clash.Prelude as C
 import qualified Clash.Sized.Vector as V
 import Data.List (findIndices)
@@ -162,12 +162,21 @@ vec = fromJust . V.fromList
 -- inputs per cycle) on a few random input vectors, against the reference
 -- formula, under every stall scenario; plus, without stalls, the cycles per
 -- vector.
-denseChecks
+denseChecks, denseShiftChecks
   :: forall ni q s nf pe.
      ( KnownNat ni, KnownNat q, KnownNat s, KnownNat nf, KnownNat pe, 1 <= ni, 1 <= q, 1 <= s, 1 <= nf, 1 <= pe
      , KnownNat (Depth ni q), 1 <= Depth ni q )
   => Int -> [Check]
-denseChecks seed =
+denseChecks = denseChecksWith @ni @q @s @nf @pe False
+-- | 'denseShiftB' (16 bit, codes of 5 bits) with random weights of two terms 0 or +-2^j.
+denseShiftChecks = denseChecksWith @ni @q @s @nf @pe True
+
+denseChecksWith
+  :: forall ni q s nf pe.
+     ( KnownNat ni, KnownNat q, KnownNat s, KnownNat nf, KnownNat pe, 1 <= ni, 1 <= q, 1 <= s, 1 <= nf, 1 <= pe
+     , KnownNat (Depth ni q), 1 <= Depth ni q )
+  => Bool -> Int -> [Check]
+denseChecksWith shifts seed =
   [ (printf "%s, stalls %d: outputs bit-exact" name s, outputs t == ref)
   | (s, pIdle, pRdy) <- scenarios
   , let t = run (bools (s * 7 + seed) pIdle) (bools (s * 13 + seed) pRdy) (40 * perVec * nVec + 200)
@@ -181,12 +190,20 @@ denseChecks seed =
     nOut = natToNum @nf * natToNum @pe
     pe = natToNum @pe :: Int
     nVec = 6
-    name = printf "dense %dx%d (pin %d, pe %d, s %d)" nIn nOut pin pe simd :: String
+    name = printf "%s %dx%d (pin %d, pe %d, s %d)" (if shifts then "denseShiftB" else "dense" :: String) nIn nOut pin pe simd :: String
     perVec = max (natToNum @nf * (nIn `div` simd)) (natToNum @ni) -- groups back to back; loading overlaps
 
     -- W[o][i] and b[o]: mostly moderate, some large enough to saturate
     big = seed `mod` 2 == 0
-    w = chunks nIn (take (nOut * nIn) (ints seed (if big then -32768 else -2048) (if big then 32767 else 2047)))
+    w | shifts = map (map (\(a, c) -> term a + term c)) codes
+      | otherwise = chunks nIn (take (nOut * nIn) (ints seed (if big then -32768 else -2048) (if big then 32767 else 2047)))
+    -- shift codes of two terms (0, +-2^0 .. +-2^14, -2^15), at least one of them small enough for a 16-bit sum
+    codes = chunks nIn (take (nOut * nIn) (zip (ints (seed + 3) (if big then -15 else -9) (if big then 14 else 9)) (ints (seed + 4) (-14) 14)))
+    term a = signum a * 2 ^ max 0 (abs a - 1) :: Int
+    codeWords =
+      [ vec [ let (a, c') = codes !! (g * pe + k) !! (c * simd + j) in bitCoerce (fromIntegral a :: Signed 5, fromIntegral c' :: Signed 5)
+            | k <- [0 .. pe - 1], j <- [0 .. simd - 1] ]
+      | g <- [0 .. natToNum @nf - 1], c <- [0 .. nIn `div` simd - 1] ] :: [Vec (pe * s) (Signed 10)]
     b = take nOut (ints (seed + 1) (-32768) 32767)
     xs = chunks nIn (take (nVec * nIn) (ints (seed + 2) (-4096) 4095))
     ref = [[refDot 8 (b !! o) (w !! o) x | o <- [0 .. nOut - 1]] | x <- xs]
@@ -198,13 +215,25 @@ denseChecks seed =
     bWords = [vec [fromIntegral (b !! (g * pe + k)) | k <- [0 .. pe - 1]] | g <- [0 .. natToNum @nf - 1]]
     beats = map (vec . map fromIntegral) (concatMap (chunks pin) xs) :: [Vec (q * s) Value]
 
-    run idle ready n = runBlock @Dom100 (dense @8 @ni @q @s @nf @pe (listRom wWords) (listRom bWords)) idle ready n beats
+    run idle ready n
+      | shifts = runBlock @Dom100 (denseShiftB @5 @8 @16 @16 @ni @q @s @nf @pe (listRom codeWords) (listRom bWords)) idle ready n beats
+      | otherwise = runBlock @Dom100 (dense @8 @ni @q @s @nf @pe (listRom wWords) (listRom bWords)) idle ready n beats
     outputs t = chunks nOut (map (fromIntegral :: Value -> Int) (concatMap C.toList (transferred t)))
 
     t0 = run [False] [True] (perVec * nVec + 50)
     lastBeats = [k | (k, j) <- zip (findIndices isTransfer t0) [1 :: Int ..], j `mod` natToNum @nf == 0]
     isTransfer (d, r) = r && maybe False (const True) d
     gaps = zipWith (-) (drop 1 lastBeats) lastBeats
+
+-- | 'shift2' in 8 bits (codes of 4 bits): every pair of codes whose weight fits 8 bits,
+-- times every input, against the product.
+shift2Checks :: [Check]
+shift2Checks =
+  [ ( "shift2, 8 bit: all inputs, all pairs of terms"
+    , and [ sumShift2 (shift2 @4 x (bitCoerce (a, c)) :> Nil) == (resize (mulProd x (fromIntegral w)) :: Signed 16)
+          | a <- [minBound .. maxBound :: Signed 4], c <- [minBound .. maxBound :: Signed 4]
+          , let w = term a + term c, w >= -128, w < 128, x <- [minBound .. maxBound :: Signed 8] ] ) ]
+  where term k = let m = abs (toInteger k) in if m == 0 then 0 else signum (toInteger k) * 2 ^ (m - 1)
 
 -- ---------------------------------------------------------------------------
 -- CNN blocks
@@ -594,6 +623,11 @@ main = do
           ++ denseChecks @2 @1 @4 @1 @3 10  -- SIMD 4, one slice per beat, saturating
           ++ denseChecks @1 @2 @3 @3 @2 7   -- SIMD 3, whole input in one beat
           ++ denseChecks @4 @1 @8 @2 @2 12  -- SIMD 8: 32 -> 4, saturating
+          ++ shift2Checks
+          ++ denseShiftChecks @6 @1 @1 @4 @1 21  -- one product per cycle
+          ++ denseShiftChecks @3 @2 @2 @2 @4 22
+          ++ denseShiftChecks @1 @2 @3 @3 @2 23
+          ++ denseShiftChecks @4 @1 @8 @2 @2 24
           --                 k  h  w  c
           ++ windowChecks   @3 @5 @6 @2 31
           ++ windowChecks   @1 @3 @4 @3 32  -- 1x1: every pixel

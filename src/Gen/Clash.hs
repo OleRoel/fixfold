@@ -26,6 +26,7 @@ module Gen.Clash
   , Stage (..)
   , plan
   , render
+  , shiftProblem
   , isCnn
   , macFolds
   , macLanes
@@ -43,7 +44,7 @@ module Gen.Clash
 
 import Control.Monad (when)
 import Data.Bits (countTrailingZeros, (.&.))
-import Data.List (intercalate)
+import Data.List (intercalate, sortOn)
 import qualified Data.Vector.Unboxed as U
 import Numeric (showHex)
 
@@ -67,6 +68,10 @@ data Opts = Opts
     -- wrapper's input queue loses cycles, so it is more than latency + overhead)
   , oBits   :: Int
     -- ^ value width B (16; less: Blocks.Dense.denseB, the last layer's outputs 16 bit)
+  , oShift  :: Maybe Int
+    -- ^ shifts and adders instead of multipliers (Blocks.Dense.denseShiftB; every weight 0,
+    -- +-2^j or a sum of two such terms); layers with at most this many weight words get them as
+    -- constants in the logic instead of a ROM
   }
 
 -- | The number format of the options.
@@ -460,12 +465,45 @@ pow2Code :: Int -> Int
 pow2Code 0 = 0
 pow2Code v = signum v * (countTrailingZeros (abs v) + 1)
 
+-- | A weight of B bits as two terms 0 or +-2^j that fit B bits too, given by their shift
+-- codes ('pow2Code'), if it is such a sum: with as few negative terms as possible, a single
+-- negative one first (Blocks.Fixed.shift2 needs no second carry then).
+shiftTerms :: Int -> Int -> Maybe (Int, Int)
+shiftTerms b v =
+  case sortOn negatives [(x, v - x) | x <- 0 : concat [[negate p, p] | p <- map (2 ^) [0 .. b - 1]], term x, term (v - x)] of
+    (x, y) : _ -> Just (pow2Code (min x y), pow2Code (max x y))
+    [] -> Nothing
+  where
+    term u = (u == 0 || abs u .&. (abs u - 1) == 0) && u < 2 ^ (b - 1) && u >= negate (2 ^ (b - 1))
+    negatives (x, y) = length (filter (< 0) [x, y])
+
+-- | Bits of a shift code for weights of B bits: codes -2^(c-1) .. 2^(c-1) - 1 reach every
+-- power of two that fits B bits.
+shiftBits :: Int -> Int
+shiftBits b = if b <= 8 then 4 else 5
+
+-- | Why a network cannot be built with shifts and adders ('oShift').
+shiftProblem :: Opts -> [Stage] -> Maybe String
+shiftProblem o sts = case (oShift o, [p | (k, st) <- zip [0 ..] (filter (not . isPool . single) sts), Just p <- [bad k (single st)]]) of
+  (Just _, p : _) -> Just ("--shift-add: " ++ p)
+  _ -> Nothing
+  where
+    bad :: Int -> Stage -> Maybe String
+    bad k st = case st of
+      SDense l _ -> terms k l
+      SConv _ _ _ _ _ _ l _ -> terms k l
+      SGConv _ _ _ _ _ _ _ l _ _ | not (fixedWeights l) -> Just (layerName k ++ " is a grouped convolution with weights other than 0 and +-2^j")
+      _ -> Nothing
+    terms k l = case [w | w <- U.toList (qW l), shiftTerms (oBits o) w == Nothing] of
+      w : _ -> Just (layerName k ++ " has the weight " ++ show w ++ " / 2^" ++ show (oFrac o) ++ ", not a sum of two terms 0 or +-2^j")
+      [] -> Nothing
+
 -- | The files of the design: (file name, contents).
 render :: Opts -> [QOp] -> [Stage] -> [(FilePath, String)]
 render o ops sts =
   (oModule o ++ ".hs", top)
     : [("NNCore.hs", nncore) | oTop o == TopNNCore]
-    ++ concat [[(romName k "weights", weightRom l fd) | k `notElem` fixedKs] ++ [(romName k "biases", biasRom l fd)] | (k, l, fd) <- zip3 [0 ..] layers folds]
+    ++ concat [[(romName k "weights", weightRom k l fd) | k `notElem` fixedKs, k `notElem` tabledKs] ++ [(romName k "biases", biasRom l fd)] | (k, l, fd) <- zip3 [0 ..] layers folds]
   where
     -- the layers with multipliers, as dense layers in the stream's order, and their folds
     macs = [(l, fd) | st <- sts, Just (l, fd) <- [mac st]]
@@ -544,6 +582,21 @@ render o ops sts =
     -- the type of a value in the generated code (B bits; the outputs are always Value)
     valT = if bits == 16 then "Value" else "(Signed " ++ show bits ++ ")"
     lastMacK = length layers - 1
+    -- shifts and adders: per layer the weight ROM as pairs of shift codes, or (few words) constants
+    codeBits = shiftBits bits
+    shiftWords l fd = [[pair (maybe (0, 0) id (shiftTerms bits w)) | w <- row] | row <- weightRows l fd]
+    pair (a, b) = let m = 2 ^ codeBits; v = (a `mod` m) * m + b `mod` m in if v >= m * m `div` 2 then v - m * m else v
+    shiftTabled l fd = maybe False (length (weightRows l fd) <=) (oShift o)
+    denseMacs = [(k, l, fd) | (k, l, fd) <- zip3 [0 ..] layers folds, k `notElem` groupedKs]
+    groupedKs = [k | (k, SGConv {}) <- numbered1]
+    tabledKs = [k | (k, l, fd) <- denseMacs, shiftTabled l fd]
+    shiftName k = "shifts" ++ show k
+    shiftLines = concat
+      [ [ ""
+        , "-- | " ++ layerName k ++ ": the weights as pairs of shift codes (Blocks.Fixed.shift2; layout as the weight ROM)."
+        , shiftName k ++ " :: Vec " ++ show (length ws) ++ " (Vec " ++ show (fPe fd * fS fd) ++ " (Signed " ++ show (2 * codeBits) ++ "))"
+        , shiftName k ++ " = unconcatI $(listToVecTH ([" ++ intercalate ", " (map show (concat ws)) ++ "] :: [Signed " ++ show (2 * codeBits) ++ "]))" ]
+      | (k, l, fd) <- denseMacs, k `elem` tabledKs, let ws = shiftWords l fd ]
     -- (plan: at least one stage, the last one dense)
     lastF = case reverse folds of
       f : _ -> f
@@ -640,11 +693,11 @@ render o ops sts =
          , ""
          ]
       ++ [ "import Blocks.Act (" ++ intercalate ", " actImports ++ ")" | not (null actImports) ]
-      ++ [ "import Blocks.Dense (" ++ (if bits == 16 then "dense" else "denseB") ++ ")" ]
+      ++ [ "import Blocks.Dense (" ++ (if oShift o /= Nothing then "denseShiftB" else if bits == 16 then "dense" else "denseB") ++ ")" ]
       ++ [ "import Blocks.Grouped (" ++ intercalate ", " groupedImports ++ ")" | groupedUsed ]
       ++ [ "import Blocks.Domain (Dom100)"
          , "import Blocks.Fixed (Value)"
-         , "import Blocks.Rom (blobRom, " ++ (if bits == 16 then "loadRom" else "loadRomB") ++ ")"
+         , "import Blocks.Rom (blobRom, " ++ intercalate ", " (romLoaders ++ ["vecRom" | not (null tabledKs)]) ++ ")"
          , "import Blocks.Stream (Block, (|>))"
          ]
       ++ [ "import Blocks.Wide (lanes, maxPoolWide, " ++ (if perBeat > 2 then "narrow, " else "") ++ "windowWide)" | any isWide sts ]
@@ -657,6 +710,7 @@ render o ops sts =
       ++ tableLines
       ++ gatherLines
       ++ fixedLines
+      ++ shiftLines
       ++ [ ""
          , "-- | The network hash (docs/formats.md, section 2; the hash line of a golden file)."
          , "netHash :: Integer"
@@ -783,14 +837,17 @@ render o ops sts =
     denseLines pre k l (Fold ni pin nf pe s) =
       [ pre ++ denseCall ++ " @" ++ show ni ++ " @" ++ show (pin `div` s)
           ++ " @" ++ show s ++ " @" ++ show nf ++ " @" ++ show pe
-      , "      (blobRom $(" ++ romSplice ++ show (pe * s) ++ " " ++ show (romName k "weights") ++ "))"
+      , if k `elem` tabledKs then "      (vecRom " ++ shiftName k ++ ")"
+        else "      (blobRom $(" ++ (if shifts then "loadRomB " ++ show (2 * codeBits) ++ " " else romSplice) ++ show (pe * s) ++ " " ++ show (romName k "weights") ++ "))"
       , "      (blobRom $(" ++ romSplice ++ show pe ++ " " ++ show (romName k "biases") ++ "))"
       ]
       ++ actLines k l
       where
         -- the last layer saturates to 16 bits (Gen.Quant.forwardNet)
         outBits = if k == lastMacK then 16 else bits
+        shifts = oShift o /= Nothing
         denseCall
+          | shifts = "denseShiftB @" ++ show codeBits ++ " @" ++ show (oFrac o) ++ " @" ++ show bits ++ " @" ++ show outBits
           | bits == 16 = "dense @" ++ show (oFrac o)
           | otherwise = "denseB @" ++ show (oFrac o) ++ " @" ++ show bits ++ " @" ++ show outBits
 
@@ -812,6 +869,8 @@ render o ops sts =
           | bits == 16 = name ++ " @" ++ show (oFrac o)
           | otherwise = name ++ "B @" ++ show (oFrac o) ++ " @" ++ show bits ++ " @" ++ show outBits
 
+    -- the splices used: values of B bits (biases, multiplier weights), shift codes
+    romLoaders = if bits == 16 then "loadRom" : ["loadRomB" | oShift o /= Nothing, any (\(k, _, _) -> k `notElem` tabledKs) denseMacs] else ["loadRomB"]
     romSplice = if bits == 16 then "loadRom " else "loadRomB " ++ show bits ++ " "
 
     -- the activation after layer k
@@ -827,7 +886,7 @@ render o ops sts =
 
     -- ROM layouts of Blocks.Dense: weights g * nIn/s + c -> W[g*pe + k][c*s + j] (k-major),
     -- biases g -> b[g*pe + k]
-    weightRom l fd = romFile (fPe fd * fS fd) (weightRows l fd)
+    weightRom k l fd = romFile (fPe fd * fS fd) (if oShift o /= Nothing && k `notElem` groupedKs then shiftWords l fd else weightRows l fd)
     weightRows l (Fold _ _ nf pe s) =
         [ [qW l U.! ((g * pe + k) * qIn l + c * s + j) | k <- [0 .. pe - 1], j <- [0 .. s - 1]]
         | g <- [0 .. nf - 1], c <- [0 .. qIn l `div` s - 1] ]

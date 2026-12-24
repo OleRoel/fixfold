@@ -9,6 +9,10 @@
   of the next fixfold-blocks). Tested by
   `make gates-test`. The hashes and the generated code of other networks are unchanged.
 - The importer reads uint64 tensors.
+- `generate --shift-add [N]`: shifts and adders instead of multipliers, for networks whose weights are
+  all 0, +-2^j or a sum of two such terms (others are rejected). Same outputs, cycles and register map;
+  layers with at most N weight words (default 4) have them as constants in the logic. Needs
+  `Blocks.Dense.denseShiftB` of the next fixfold-blocks. Without the option the generated code is unchanged.
 
 ## 0.4.0.0 (2026-12-19)
 
