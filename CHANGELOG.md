@@ -13,6 +13,7 @@
   all 0, +-2^j or a sum of two such terms (others are rejected). Same outputs, cycles and register map;
   layers with at most N weight words (default 4) have them as constants in the logic. Needs
   `Blocks.Dense.denseShiftB` of the next fixfold-blocks. Without the option the generated code is unchanged.
+  Tested by `make shift-test`.
 
 ## 0.4.0.0 (2026-12-19)
 

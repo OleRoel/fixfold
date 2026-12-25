@@ -8,7 +8,7 @@
 #                    (ref-check, ref-check-bits), then the generated C natively, from C++
 #                    and on aarch64 under QEMU
 # Not here: the simulations of generated designs (golden, golden-avalon, group-test, wide-test,
-# bits-test, colour-test: long), Quartus (check-core) and the board.
+# shift-test, bits-test, colour-test: long), Quartus (check-core) and the board.
 name: CI
 
 on:

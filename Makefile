@@ -52,7 +52,7 @@ CLASH_EXTS = BinaryLiterals ConstraintKinds DataKinds DeriveAnyClass DeriveGener
              TemplateHaskell TupleSections TypeApplications TypeFamilies TypeOperators
 GHC_CLASH = cd clash && cabal exec -v0 -- ghc -O1 -Wall $(addprefix -X,$(CLASH_EXTS))
 
-.PHONY: help build test example-vhdl generate gen-vhdl golden golden-avalon colour-test group-test wide-test gates-test c-test c-avr-test c-install-test uno-camera uno-camera-test pi-webcam pi-webcam-test check-core check-model ref-check ref-check-bits bits-test inspect inspect-all clean
+.PHONY: help build test example-vhdl generate gen-vhdl golden golden-avalon colour-test group-test wide-test shift-test gates-test c-test c-avr-test c-install-test uno-camera uno-camera-test pi-webcam pi-webcam-test check-core check-model ref-check ref-check-bits bits-test inspect inspect-all clean
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | sort | awk 'BEGIN {FS = ":.*?## "}; {printf "\033[36m%-30s\033[0m %s\n", $$1, $$2}'
@@ -126,10 +126,10 @@ golden-avalon: generate $(GOLDEN) ## Bus-level golden test of the generated NNCo
 # c1 3x16x16 pad 1, c2 3x15x15 5x5 pad 2 with crop, c1_same = c1 with auto_pad SAME_UPPER,
 # l18 / l32 (a small colour CNN on 18x18 / 32x32), leaky3 / sigmoid / tanh (784-64-10 MLPs), sigout (a
 # sigmoid on the outputs), dw / gc / dct (depthwise and grouped convolutions, group-test), gp, gq (as gc,
-# on an even size, wide-test). Golden files:
+# on an even size, wide-test), sa (weights of two powers of two, shift-test). Golden files:
 # fixfold's reference model on the script's input vectors; ref-check compares every golden
 # file with the script's independent numpy integer model.
-TM_RANDOM = c1 c2 c1_same l18 l32 leaky3 sigmoid tanh sigout dw gc dct gp gq
+TM_RANDOM = c1 c2 c1_same l18 l32 leaky3 sigmoid tanh sigout dw gc dct gp gq sa
 
 $(addprefix $(TM_DIR)/,$(addsuffix .onnx,$(TM_RANDOM))) &: scripts/test_models.py
 	$(PY) scripts/test_models.py models $(TM_DIR)
@@ -236,6 +236,40 @@ wide-test: $(CNN_GOLDEN) $(addprefix $(TM_DIR)/golden_,gp.txt gq.txt dct.txt) ##
 	  if $(RUN) generate $(TM_DIR)/$${r%%:*}.onnx --in-beat $${r#*:} --out build/wide/rejected > /dev/null 2>&1; \
 	  then echo "$$r accepted, but must be rejected"; exit 1; else echo "$$r rejected"; fi; done
 	@echo "wide-test: PASS"
+
+# ---- Shifts and adders instead of multipliers (--shift-add, Blocks.Dense.denseShiftB) ----
+# Each run of the model sa is bits:frac:in-beat:simd:N ("-" = default folds; N: layers with at most N
+# weight words have them in the logic, 0 = all in ROMs). The outputs alone would not show an option
+# without effect, so the generated Net.hs must not import a layer with multipliers either.
+SHIFT_DIR  = build/shift-test
+SHIFT_RUNS = 16:8:3:-:4 16:8:3:9,3,2:0 8:4:3:-:4 8:4:6:27,9,8:0 8:4:12:27,9,1:4
+
+shift-test: build $(TM_DIR)/sa.onnx $(TM_DIR)/c1.onnx $(TM_DIR)/dw.onnx ## Shifts and adders (--shift-add): make golden and golden-avalon per SHIFT_RUNS, and the networks it must reject
+	@mkdir -p $(SHIFT_DIR)
+	@for r in $(SHIFT_RUNS); do \
+	  set -- $$(echo $$r | tr : ' '); d=$(SHIFT_DIR); q=$$1-$$2; \
+	  a="--bits $$1 --frac $$2 --in-beat $$3$$([ "$$4" = - ] || echo " --simd $$4") --shift-add $$5"; \
+	  $(PY) scripts/test_models.py narrow $(TM_DIR)/inputs_sa.txt $$d/in_$$q.txt $$1 $$2 || exit 1; \
+	  $(RUN) golden $(TM_DIR)/sa.onnx $$d/in_$$q.txt --bits $$1 --frac $$2 --out $$d/golden_$$q.txt 2>/dev/null || exit 1; \
+	  $(PY) scripts/test_models.py check $(TM_DIR)/sa.onnx $$d/golden_$$q.txt || exit 1; \
+	  echo "== sa, $$a"; \
+	  for t in golden golden-avalon; do \
+	    log=$$d/log-$$q-$$3-$$4-$$5-$$t.txt; \
+	    if $(MAKE) -s --no-print-directory $$t ONNX=$(TM_DIR)/sa.onnx GOLDEN=$$d/golden_$$q.txt \
+	         GEN_DIR=build/gen-shift GEN_ARGS="$$a" > $$log 2>&1; \
+	    then grep -E '^(no stalls|random stalls|cycle counts|plain|bus gaps|START while|overlap|packed)' $$log | sed 's/^/  /'; \
+	    else tail -20 $$log; echo "FAIL ($$log)"; exit 1; fi; \
+	    if ! grep -q '^import Blocks.Dense (denseShiftB)' build/gen-shift/Net.hs || grep -qE '\b(dense|denseB|grouped|groupedB) @' build/gen-shift/Net.hs; \
+	    then echo "FAIL: build/gen-shift/Net.hs has a layer with multipliers"; exit 1; fi; \
+	  done; \
+	done
+	@for r in "c1:not a sum of two terms" "dw:grouped convolution with weights other than"; do \
+	  m=$${r%%:*}; log=$(SHIFT_DIR)/rejected-$$m.txt; \
+	  if $(RUN) generate $(TM_DIR)/$$m.onnx --shift-add --out $(SHIFT_DIR)/rejected > $$log 2>&1; \
+	  then echo "$$m accepted, but must be rejected"; exit 1; fi; \
+	  grep -q -e "--shift-add: .*$${r#*:}" $$log || { cat $$log; echo "$$m rejected for another reason"; exit 1; }; \
+	  echo "$$m rejected"; done
+	@echo "shift-test: PASS"
 
 # ---- The C target (Gen.C; docs/design.md, "C target") ----
 # Each model: fixfold c, then tests/c/check.c with the generated net.c against a golden file,

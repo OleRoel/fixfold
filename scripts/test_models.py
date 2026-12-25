@@ -8,7 +8,8 @@ Run in this repository's Python environment (pyproject.toml: torch, onnx, onnxru
       random-weight models and their input vectors: c1, c2, c1_same, l18, l32 (colour input,
       Conv padding), leaky3, sigmoid, tanh (784-64-10 MLPs), sigout (a sigmoid on the outputs),
       dw, gc, dct (grouped and depthwise convolutions), gp (as gc, on an even size),
-      gq (as gp, of the first convolution only 8 x 8 outputs are used);
+      gq (as gp, of the first convolution only 8 x 8 outputs are used),
+      sa (weights that are sums of two powers of two, for generate --shift-add);
       OUTDIR/NAME.onnx and
       OUTDIR/inputs_NAME.txt
   uv run python scripts/test_models.py variants MLP.onnx GOLDEN OUTDIR
@@ -107,12 +108,30 @@ def models():
                              nn.Conv2d(4, 8, 3, groups=4), nn.ReLU(), nn.MaxPool2d(2),
                              nn.Flatten(), nn.Linear(8, 5)), (6, 12, 12)
 
+    def sa():
+        # for --shift-add: gq's shapes with three channels in; the weights of the first
+        # convolution and the dense layer are sums of two terms 0 or +-2^j (j = -4 .. -1), a few
+        # of them at the ends of Q4.4 (-8 is the largest shift there); those of the grouped
+        # convolution are 0 or +-2^j. Exact with 4 or more fractional bits
+        import torch
+        m = nn.Sequential(nn.Conv2d(3, 4, 3), nn.ReLU(), nn.MaxPool2d(2),
+                          nn.Conv2d(4, 8, 3, groups=4), nn.ReLU(), nn.MaxPool2d(2),
+                          nn.Flatten(), nn.Linear(8, 5))
+        def term(w):
+            return torch.randint(-1, 2, w.shape) * 2.0 ** torch.randint(-4, 0, w.shape)
+        with torch.no_grad():
+            for i in (0, 7):
+                m[i].weight.copy_(term(m[i].weight) + term(m[i].weight))
+                m[i].weight.view(-1)[:3] = torch.tensor([-8.0, 6.0, -7.9375])
+            m[3].weight.copy_(term(m[3].weight))
+        return m, (3, 12, 12)
+
     # in this order: every model's random weights (and hash) stay as before the later ones
     # were added (c1, c2 first, then l18, l32, then the MLPs, then sigout, then dw, gc, dct,
-    # then gp, gq)
+    # then gp, gq, then sa)
     return {"c1": c1, "c2": c2, "l18": colour_cnn(18), "l32": colour_cnn(32),
             "leaky3": mlp(nn.LeakyReLU(0.125)), "sigmoid": mlp(nn.Sigmoid()), "tanh": mlp(nn.Tanh()),
-            "sigout": sigout, "dw": dw, "gc": gc, "dct": dct, "gp": gp, "gq": gq}
+            "sigout": sigout, "dw": dw, "gc": gc, "dct": dct, "gp": gp, "gq": gq, "sa": sa}
 
 def export(out):
     import torch

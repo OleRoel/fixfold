@@ -95,6 +95,7 @@ make golden     # simulate the generated design against golden vectors (make gol
 make colour-test # colour input + Conv padding: test models, independent references, golden + golden-avalon (~3 min)
 make group-test # grouped and depthwise convolutions: the same for test models with Conv group > 1
 make wide-test # two and four pixels per input beat (--in-beat 2 or 4 * channels): golden + golden-avalon
+make shift-test # shifts and adders instead of multipliers (--shift-add): the same for a model with such weights
 make inspect    # build and print the graph of the MNIST CNN (ONNX=... for another)
 ```
 
