@@ -12,7 +12,8 @@
 - `Blocks.Dense`, `Blocks.Grouped`: accumulators as wide as the layer needs (`Blocks.Fixed.AccOf`) instead
   of 48 bits; the outputs are unchanged. `saturate`, `rescale`, `biasAcc`, `addProd` and `mulAcc` take any
   accumulator width.
-- `Blocks.Measure`: networks with inputs of any numeric type, not only `Signed`.
+- `Blocks.Measure`: networks with inputs of any numeric type, not only `Signed` (the first type parameter of
+  `netCycles` and `netCyclesReport` is now that type instead of the width).
 
 ## 0.1.6.0 (2026-12-19)
 

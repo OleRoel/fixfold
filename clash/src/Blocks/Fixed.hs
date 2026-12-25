@@ -71,7 +71,8 @@ type Prod = Signed 32
 mulProd :: (KnownNat b) => Signed b -> Signed b -> Signed (b + b)
 mulProd = mul
 
--- | Add a product, or a sum of products (no wider than the accumulator).
+-- | Add a product, or a sum of products; its type may be wider than the accumulator, its value
+-- must fit (as with 'AccOf').
 addProd :: (KnownNat a, KnownNat m) => Signed a -> Signed m -> Signed a
 addProd acc p = acc + resize p
 

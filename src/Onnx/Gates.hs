@@ -7,7 +7,7 @@
 -- >  GreaterOrEqual (pixels, thresholds [P, 1, 1]), Cast    P bit planes
 -- >  fixfold.gates.LogicConv (x, leaves, gates)             trees of gates
 -- >  MaxPool (after a LogicConv)                            OR
--- >  Flatten / Reshape, Gemm                                the linear layer
+-- >  Flatten, Gemm                                          the linear layer
 --
 -- LogicConv is an ONNX function: a model carries its body in standard
 -- operators, so other runtimes compute it too (scripts/gates_onnx.py). Only

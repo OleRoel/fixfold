@@ -197,7 +197,7 @@ offsets:
 A logic gate network computes with single bits: an 8-bit image becomes bit planes, convolutions made
 of two-input gates follow, and one linear layer adds the weights of the bits that are set. No
 multipliers. fixfold recognises such a model by the ONNX domain `fixfold.gates`; `check`, `golden`,
-`c` and `generate` take it like any other (not `--stream`, `--qnet` and `--pe`).
+`c` and `generate` take it like any other (not `--stream`, `--qnet`, `--pe` and `--shift-add`).
 
 **ONNX graph**, a chain:
 

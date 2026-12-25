@@ -373,7 +373,7 @@ generateGates path (GenArgs out o gold qnet blocksDir) m = do
   let fmt = optsFmt o
       die' e = hPutStrLn stderr (path ++ ": " ++ e) >> exitFailure
   q <- readGates path fmt m
-  when (qnet || oPe o /= Nothing) $ die' "a gate network: --qnet and --pe do not apply"
+  when (qnet || oPe o /= Nothing || oShift o /= Nothing) $ die' "a gate network: --qnet, --pe and --shift-add do not apply"
   when (gold /= Nothing && not nncore) $ die' "--golden needs --top nncore"
   when (nncore && refIn (gateRef fmt q) > 1024) $ die' "--top nncore: at most 1024 inputs (docs/formats.md, section 5)"
   let inBeat = maybe 1 id (oInBeat o)

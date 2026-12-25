@@ -269,6 +269,10 @@ shift-test: build $(TM_DIR)/sa.onnx $(TM_DIR)/c1.onnx $(TM_DIR)/dw.onnx ## Shift
 	  then echo "$$m accepted, but must be rejected"; exit 1; fi; \
 	  grep -q -e "--shift-add: .*$${r#*:}" $$log || { cat $$log; echo "$$m rejected for another reason"; exit 1; }; \
 	  echo "$$m rejected"; done
+	@$(PY) scripts/gates_onnx.py models $(SHIFT_DIR)/gates > /dev/null
+	@if $(RUN) generate $(SHIFT_DIR)/gates/g1.onnx --bits 8 --frac 7 --shift-add --cycles 1,1 --out $(SHIFT_DIR)/rejected > $(SHIFT_DIR)/rejected-g1.txt 2>&1; \
+	then echo "g1 (gate network) accepted with --shift-add, but must be rejected"; exit 1; fi; \
+	grep -q -e "--shift-add do not apply" $(SHIFT_DIR)/rejected-g1.txt || { cat $(SHIFT_DIR)/rejected-g1.txt; exit 1; }; echo "g1 rejected"
 	@echo "shift-test: PASS"
 
 # ---- The C target (Gen.C; docs/design.md, "C target") ----

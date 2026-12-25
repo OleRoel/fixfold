@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+Breaking change of the library: `Gen.Clash.Opts` has a new field `oShift`; code that builds it
+positionally needs it. The command line only gains options.
+
 - Logic gate networks (docs/formats.md, section 6): models with the ONNX function
   `fixfold.gates.LogicConv` (scripts/gates_onnx.py), bit planes, gate convolutions and one linear
   layer. `check`, `golden`, `c` (bit-sliced, `NAME_forward_batch`) and `generate` (a streaming
